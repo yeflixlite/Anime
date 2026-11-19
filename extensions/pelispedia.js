@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         Pelis Premium
-// @version      v0.1.9
+// @version      v0.2.0
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
@@ -304,7 +304,7 @@ export default class extends Extension {
 
   // ------------------------------------------------------------------ Embed69
   e69Data(html) {
-    const m = String(html || "").match(/let\s+dataLink\s*=\s*(\[[\s\S]*?\]);/);
+    const m = String(html || "").match(/(?:let|var|const)\s+dataLink\s*=\s*(\[[\s\S]*?\]);/);
     if (!m) return null;
     try {
       return JSON.parse(m[1]);
@@ -346,6 +346,7 @@ export default class extends Extension {
     if (n === "vidhide" || n === "vh") return { key: "vidhide", name: "VidHide" };
     if (n === "voe") return { key: "voe", name: "Voe" };
     if (n === "filemoon" || n === "byse") return { key: "filemoon", name: "Filemoon" };
+    if (n === "doodstream" || n === "dood") return { key: "doodstream", name: "DoodStream" };
     return null;
   }
 
@@ -371,22 +372,41 @@ export default class extends Extension {
       mode: CryptoJS.mode.CBC,
       padding: CryptoJS.pad.Pkcs7,
     });
-    return plain.toString(CryptoJS.enc.Utf8).replace(/\0+$/, "").trim();
+    return plain.toString(CryptoJS.enc.Utf8).replace(/\0+$/, "").replace(/`/g, "").trim();
   }
 
   e69Servers(html) {
     const data = this.e69Data(html);
     if (!data) return [];
-    const challenge = (String(html).match(/POW_CHALLENGE\s*=\s*'([^']+)'/) || [])[1];
-    const salt = (String(html).match(/POW_SALT\s*=\s*'([^']+)'/) || [])[1];
-    const diff = parseInt(
-      (String(html).match(/POW_DIFFICULTY\s*=\s*(\d+)/) || [])[1] || "0",
-      10
-    );
-    if (!challenge || !salt || typeof CryptoJS === "undefined") return [];
-    const nonce = this.e69Nonce(challenge, diff);
-    if (nonce < 0) return [];
-    const key = CryptoJS.SHA256(challenge + nonce + salt);
+
+    let key = null;
+    if (typeof CryptoJS !== "undefined") {
+      // 1. Formato nuevo Embed69: LINK_CHALLENGE + LINK_SALT (sin POW)
+      const linkChallenge =
+        (String(html).match(/LINK_CHALLENGE\s*=\s*['"]([^'"]+)['"]/) || [])[1] ||
+        (String(html).match(/challenge\s*[:=]\s*['"]([a-f0-9]{20,})['"]/i) || [])[1];
+      const linkSalt =
+        (String(html).match(/LINK_SALT\s*=\s*['"]([^'"]+)['"]/) || [])[1] ||
+        (String(html).match(/salt\s*[:=]\s*['"]([a-f0-9]{10,})['"]/i) || [])[1];
+
+      if (linkChallenge && linkSalt) {
+        key = CryptoJS.SHA256(linkChallenge + linkSalt);
+      } else {
+        // 2. Formato legacy con prueba de trabajo (POW_CHALLENGE, POW_SALT, POW_DIFFICULTY)
+        const powChallenge = (String(html).match(/POW_CHALLENGE\s*=\s*['"]([^'"]+)['"]/) || [])[1];
+        const powSalt = (String(html).match(/POW_SALT\s*=\s*['"]([^'"]+)['"]/) || [])[1];
+        const diff = parseInt(
+          (String(html).match(/POW_DIFFICULTY\s*=\s*(\d+)/) || [])[1] || "0",
+          10
+        );
+        if (powChallenge && powSalt) {
+          const nonce = this.e69Nonce(powChallenge, diff);
+          if (nonce >= 0) {
+            key = CryptoJS.SHA256(powChallenge + nonce + powSalt);
+          }
+        }
+      }
+    }
 
     const groups = [];
     for (const g of data) {
@@ -397,10 +417,14 @@ export default class extends Extension {
         const host = this.e69Host(s.servername);
         if (!host) continue;
         let link = "";
-        try {
-          link = this.e69Decrypt(s.link, key);
-        } catch (_) {
-          link = "";
+        if (typeof s.link === "string" && /^https?:\/\//i.test(s.link.trim())) {
+          link = s.link.trim();
+        } else if (key && s.link) {
+          try {
+            link = this.e69Decrypt(s.link, key);
+          } catch (_) {
+            link = "";
+          }
         }
         if (!/^https?:\/\//i.test(link)) continue;
         servers.push({ key: host.key, name: host.name, url: link });
@@ -463,33 +487,25 @@ export default class extends Extension {
     for (const s of list) headers[s.label] = s.url;
 
     const failures = [];
-    const startResolve = Date.now();
-    const GLOBAL_BUDGET = 6000;
-    // Intentar en paralelo con presupuesto global para evitar esperas secuenciales
-    const attempts = list.map((s) => {
-      const p = this.resolveEmbed(s.url, referer)
-        .then((r) => ({ s, r }))
-        .catch(() => ({ s, r: null }));
-      return this.limit(p, Math.max(1500, GLOBAL_BUDGET - (Date.now() - startResolve)), { s, r: null });
-    });
-    const results = await Promise.race([
-      Promise.all(attempts),
-      new Promise((res) => setTimeout(() => res([]), GLOBAL_BUDGET))
-    ]);
-    for (const item of results || []) {
-      const r = item && item.r;
-      if (!r || !r.url || String(r.url).startsWith("error://")) {
-        if (this._lastResolveError) {
-          failures.push((item.s?.label || "?") + ": " + this._lastResolveError);
+    for (const s of list) {
+      try {
+        const r = await this.limit(
+          this.resolveEmbed(s.url, referer),
+          4500,
+          null
+        );
+        if (r && r.url && !String(r.url).startsWith("error://")) {
+          r.headers = Object.assign({}, r.headers || {}, {
+            "X-Servers": JSON.stringify(headers),
+            "X-Primary-Server": s.label,
+            "X-Language": this.e69LangName(g.lang),
+          });
+          return r;
         }
-        continue;
-      }
-      r.headers = Object.assign({}, r.headers || {}, {
-        "X-Servers": JSON.stringify(headers),
-        "X-Primary-Server": item.s.label,
-        "X-Language": this.e69LangName(g.lang),
-      });
-      return r;
+        if (this._lastResolveError) {
+          failures.push(s.label + ": " + this._lastResolveError);
+        }
+      } catch (_) {}
     }
 
     const detail = failures.slice(0, 2).join(" | ");
