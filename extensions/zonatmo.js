@@ -345,6 +345,17 @@ export default class extends Extension {
         });
       }
     }
+    // La web lista del capitulo mas nuevo al mas antiguo. La app recorre la
+    // lista con siguiente/anterior, asi que se entrega en orden ascendente
+    // (1 -> ultimo). Sin esto "siguiente" abria el capitulo anterior.
+    episodes.sort((a, b) => {
+      const number = (ep) => {
+        const match = String(ep.name || "").match(/(\d+(?:[.,]\d+)?)/);
+        const value = parseFloat(String(match ? match[1] : "").replace(",", "."));
+        return Number.isFinite(value) ? value : Number.MAX_SAFE_INTEGER;
+      };
+      return number(a) - number(b);
+    });
 
     return {
       title,

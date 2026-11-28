@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         Pelis Premium
-// @version      v0.2.0
+// @version      v0.2.1
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
@@ -233,7 +233,7 @@ export default class extends Extension {
         epTitle = this.clean(titleMatch[1]);
       }
 
-      const epUrl = SITE + "/serie/" + slug + "/temporada/" + s + "/capitulo/" + e;
+      const epUrl = SITE + "/serie/" + slug + "#s" + s + "-e" + e;
       const displayName = epTitle ? "E" + e + " - " + epTitle : "Episodio " + e;
 
       if (!seasonsMap[s]) seasonsMap[s] = [];
@@ -255,7 +255,7 @@ export default class extends Extension {
         const titleMatch = inner.match(/<span[^>]*class=["'][^"']*text-nova-text[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
         if (titleMatch) epTitle = this.clean(titleMatch[1]);
 
-        const epUrl = SITE + "/serie/" + slug + "/temporada/" + s + "/capitulo/" + e;
+        const epUrl = SITE + "/serie/" + slug + "#s" + s + "-e" + e;
         const displayName = epTitle ? "E" + e + " - " + epTitle : "Episodio " + e;
 
         if (!seasonsMap[s]) seasonsMap[s] = [];
@@ -451,7 +451,26 @@ export default class extends Extension {
     let vid = raw;
     let referer = SITE + "/";
     if (!/\/vidurl\//i.test(raw)) {
-      const page = await this.get(raw, SITE + "/");
+      let page = "";
+      const epApiMatch = raw.match(/\/(?:serie|anime)\/([^/#?]+).*?(?:#|\?|&)s(\d+)-e(\d+)/i) ||
+                         raw.match(/\/(?:serie|anime)\/([^/#?]+)\/temporada\/(\d+)\/capitulo\/(\d+)/i);
+      if (epApiMatch) {
+        const sType = /anime/i.test(raw) ? "anime" : "serie";
+        const sSlug = epApiMatch[1];
+        const sNum = epApiMatch[2] || epApiMatch[4];
+        const eNum = epApiMatch[3] || epApiMatch[5];
+        const apiUrl = SITE + "/api/episodio/" + sType + "/" + encodeURIComponent(sSlug) + "/" + sNum + "/" + eNum;
+        const apiRes = await this.get(apiUrl, raw);
+        if (apiRes) {
+          try {
+            const j = typeof apiRes === "string" ? JSON.parse(apiRes) : apiRes;
+            page = j.html || "";
+          } catch (_) {}
+        }
+      }
+      if (!page) {
+        page = await this.get(raw, SITE + "/");
+      }
       if (!page) return this.err("No se pudo abrir la ficha");
       vid = this.vidUrl(page, raw);
       if (!vid) return this.err("Sin servidores disponibles");

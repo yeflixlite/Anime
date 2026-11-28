@@ -1,6 +1,6 @@
 ﻿// ==MiruExtension==
 // @name         Latanime
-// @version      v0.1.4
+// @version      v0.1.5
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
@@ -46,6 +46,17 @@ const VOE_MIRRORS = [
 ];
 
 export default class extends Extension {
+  clean(s) {
+    return String(s || "")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/&quot;/gi, '"')
+      .replace(/&#0?39;/g, "'")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
   // ------------------------------------------------------------------ listas
   async latest(page) {
     try {
@@ -75,31 +86,27 @@ export default class extends Extension {
   async parseCards(res) {
     if (!res || typeof res !== "string") return [];
     const out = [];
-    let items = [];
-    try {
-      items = await this.querySelectorAll(res, "div.row > div");
-    } catch (_) {
-      items = [];
-    }
-    for (const el of items) {
-      const html = el.content;
-      const url = await this.getAttributeText(html, "a", "href");
-      if (!url || url.indexOf("/anime/") === -1) continue;
+    const seen = {};
+    const re = /<a\b[^>]*href=["']([^"']*\/anime\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    let m;
+    while ((m = re.exec(res))) {
+      const url = this.norm(m[1]);
+      if (!url || seen[url]) continue;
+      seen[url] = 1;
+      const inner = m[2];
+      const titleMatch =
+        inner.match(/<div[^>]*class=["'][^"']*seriedetails[^"']*["'][^>]*>[\s\S]*?<h3[^>]*>([\s\S]*?)<\/h3>/i) ||
+        inner.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i) ||
+        inner.match(/alt=["'](?:Ver\s+)?([^"']+?)(?:\s+online)?["']/i);
+      const title = titleMatch ? this.clean(titleMatch[1]) : "";
+      if (!title) continue;
 
-      let title = "";
-      try {
-        title = ((await this.querySelector(html, "div.seriedetails > h3").text) || "").trim();
-      } catch (_) {}
-      if (!title) {
-        try {
-          title = ((await this.querySelector(html, "h3").text) || "").trim();
-        } catch (_) {}
-      }
+      const imgMatch =
+        inner.match(/data-src=["']([^"']+)["']/i) ||
+        inner.match(/src=["']([^"']+)["']/i);
+      const cover = imgMatch ? this.norm(imgMatch[1]) : "";
 
-      let cover = await this.getAttributeText(html, "img", "data-src");
-      if (!cover) cover = await this.getAttributeText(html, "img", "src");
-
-      if (title) out.push({ title: title, url: url, cover: cover || "" });
+      out.push({ title: title, url: url, cover: cover });
     }
     return out;
   }
@@ -117,19 +124,23 @@ export default class extends Extension {
       return { title: "Latanime", cover: "", desc: "No se pudo cargar el detalle.", episodes: [] };
     }
 
-    let title = "";
-    try {
-      title = ((await this.querySelector(res, "div.row > div > h2").text) || "").trim();
-    } catch (_) {}
-    if (!title) title = this.meta(res, "og:title");
+    const titleMatch =
+      res.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) ||
+      res.match(/property=["']og:title["'][^>]*content=["']([^"']+)["']/i);
+    const title = titleMatch
+      ? this.clean(titleMatch[1]).replace(/^Ver\s+/i, "").replace(/\s+Online\s+HD.*$/i, "").trim()
+      : "Latanime";
 
-    let cover = this.meta(res, "og:image");
-    if (!cover) cover = await this.getAttributeText(res, "img", "src");
+    const coverMatch =
+      res.match(/property=["']og:image["'][^>]*content=["']([^"']+)["']/i) ||
+      res.match(/<img[^>]*class=["'][^"']*img-fluid[^"']*["'][^>]*src=["']([^"']+)["']/i) ||
+      res.match(/<img[^>]*src=["']([^"']+)["']/i);
+    const cover = coverMatch ? this.norm(coverMatch[1]) : "";
 
-    let desc = "";
-    try {
-      desc = ((await this.querySelector(res, "p.my-2").text) || "").replace(/\s+/g, " ").trim();
-    } catch (_) {}
+    const descMatch =
+      res.match(/<p\b[^>]*class=["'][^"']*\bmy-2\b[^"']*["'][^>]*>([\s\S]*?)<\/p>/i) ||
+      res.match(/property=["']og:description["'][^>]*content=["']([^"']+)["']/i);
+    const desc = descMatch ? this.clean(descMatch[1]) : "";
 
     // Episodios: enlaces /ver/<slug>-episodio-N
     const eps = [];
@@ -137,13 +148,20 @@ export default class extends Extension {
     const re = /<a\b[^>]*href=["']([^"']*\/ver\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
     let m;
     while ((m = re.exec(res))) {
-      const href = this.fix(m[1]);
+      const href = this.norm(m[1]);
       if (!href || seen[href]) continue;
       seen[href] = 1;
-      const name = m[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      const name = this.clean(m[2]);
       eps.push({ name: name || ("Episodio " + (eps.length + 1)), url: href });
     }
-    eps.reverse();
+    const episodeNumber = (ep) => {
+      const fromUrl = String(ep.url || "").match(/(?:episodio|episodios|episode|capitulo|cap)[-_/](\d+(?:[.,]\d+)?)/i);
+      const fromName = String(ep.name || "").match(/(\d+(?:[.,]\d+)?)/);
+      const raw = (fromUrl && fromUrl[1]) || (fromName && fromName[1]);
+      const value = parseFloat(String(raw || "").replace(",", "."));
+      return Number.isFinite(value) ? value : Number.MAX_SAFE_INTEGER;
+    };
+    eps.sort((a, b) => episodeNumber(a) - episodeNumber(b));
 
     const groups = [];
     if (eps.length > 0) {
@@ -198,12 +216,12 @@ export default class extends Extension {
       "X-Server-Referers": JSON.stringify(refs),
     };
 
-    // Primario: probar primero los hosts mas fiables (mp4upload, mixdrop, ...).
+    // Probar servidores ordenados por prioridad hasta que uno responda
     const ordered = servers.slice().sort((a, b) => this.rankHost(a.url) - this.rankHost(b.url));
-    for (const s of ordered.slice(0, 3)) {
+    for (const s of ordered) {
       let r = null;
       try {
-        r = await this.limit(this.resolveEmbed(s.url, full), 2000, null);
+        r = await this.limit(this.resolveEmbed(s.url, full), 3500, null);
       } catch (_) {
         r = null;
       }
@@ -263,11 +281,18 @@ export default class extends Extension {
   // Prioridad de servidores. byse primero y voe como respaldo automatico.
   rankHost(u) {
     const h = (String(u || "").match(/^https?:\/\/([^\/]+)/i) || ["", ""])[1].toLowerCase();
-    if (h.indexOf("byse") !== -1 || h.indexOf("filemoon") !== -1) return 0;
-    if (h.indexOf("voe") !== -1 || h.indexOf("derricknationtop") !== -1 || h.indexOf("ashleyhardat") !== -1) return 1;
-    if (h.indexOf("mixdrop") !== -1 || h.indexOf("mxdrop") !== -1) return 2;
-    if (h.indexOf("mp4upload") !== -1) return 3;
+    // 0 = VOE (directo y rapido HLS)
+    if (h.indexOf("voe") !== -1 || VOE_RE.test(h)) return 0;
+    // 1 = mp4upload (mp4 directo)
+    if (h.indexOf("mp4upload") !== -1) return 1;
+    // 2 = StreamWish (listeamed, swdyu, hglink, streamwish, etc.)
+    if (/streamwish|listeamed|swdyu|streamhg|hglink|awish|playnixes/i.test(h)) return 2;
+    // 3 = Byse / Filemoon
+    if (h.indexOf("byse") !== -1 || h.indexOf("filemoon") !== -1) return 3;
+    // 4 = DoodStream
     if (h.indexOf("dood") !== -1 || h.indexOf("playmogo") !== -1 || h.indexOf("ds2") !== -1) return 4;
+    // 5 = MixDrop
+    if (h.indexOf("mixdrop") !== -1 || h.indexOf("mxdrop") !== -1) return 5;
     return 9;
   }
 
@@ -303,13 +328,17 @@ export default class extends Extension {
       return { type: "mp4", url: src, headers: { Referer: referer, "User-Agent": UA } };
     }
 
-    // Byse/Filemoon y VOE se resuelven aqui (sin proxy), igual que mixdrop.
-    if (BYSE_RE.test(src)) {
-      const r = await this.byse(src);
-      if (r) return r;
-    }
+    // VOE, Byse/Filemoon y StreamWish se resuelven aqui (sin proxy)
     if (VOE_RE.test(src)) {
       const r = await this.voe(src);
+      if (r) return r;
+    }
+    if (/streamwish|listeamed|swdyu|streamhg|hglink|awish|playnixes/i.test(src)) {
+      const r = await this.streamwish(src);
+      if (r) return r;
+    }
+    if (BYSE_RE.test(src)) {
+      const r = await this.byse(src);
       if (r) return r;
     }
 
@@ -343,6 +372,49 @@ export default class extends Extension {
     if (r) return r;
 
     return null;
+  }
+
+
+  // ---- StreamWish / Listeamed --------------------------------------------
+  async streamwish(embed) {
+    try {
+      const src = this.fix(embed);
+      let page = src;
+      let html = await this.request("", {
+        headers: { "Miru-Url": page, Referer: "https://latanime.org/", "User-Agent": UA },
+      });
+      if (typeof html !== "string" || !html) return null;
+
+      // Seguir posible redireccion JS de listeamed
+      const red = html.match(/window\.location\.replace\(['"]([^'"]+)['"]\)/i);
+      if (red) {
+        page = red[1];
+        html = await this.request("", {
+          headers: { "Miru-Url": page, Referer: src, "User-Agent": UA },
+        });
+        if (typeof html !== "string" || !html) return null;
+      }
+
+      let un = "";
+      if (html.indexOf("eval(function(p,a,c,k,e") !== -1) {
+        un = this.unpack(this.locate(html, "links")) || this.unpack(this.locate(html, "sources")) || this.unpack(html) || "";
+      }
+      const text = un || html;
+      const m =
+        text.match(/["']((?:https?:)?\/\/[^"'\s]+\.m3u8[^"'\s]*)["']/i) ||
+        text.match(/["'](https?:[^"']+\.mp4[^"']*)["']/i);
+      if (m) {
+        const u = this.fix(m[1]);
+        return {
+          type: /\.m3u8/i.test(u) ? "hls" : "mp4",
+          url: u,
+          headers: { Referer: page, "User-Agent": UA },
+        };
+      }
+      return this.findStream(text, page);
+    } catch (_) {
+      return null;
+    }
   }
 
   // ---- DoodStream --------------------------------------------------------
