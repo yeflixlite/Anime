@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         Pelis Premium
-// @version      v0.2.1
+// @version      v0.2.2
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
@@ -214,12 +214,13 @@ export default class extends Extension {
     const seen = {};
 
     // 1. Método moderno: data-season + data-episode (PelisPedia actual)
-    const reModern = /<a\s+[^>]*href=["'](?:#s\d+-e\d+|[^"']*)["'][^>]*data-season=["'](\d+)["'][^>]*data-episode=["'](\d+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    const reModern =
+      /<a\s+[^>]*?data-season=["'](\d+)["'][^>]*?data-episode=["'](\d+)["'][^>]*>([\s\S]*?)<\/a>|<a\s+[^>]*?data-episode=["'](\d+)["'][^>]*?data-season=["'](\d+)["'][^>]*>([\s\S]*?)<\/a>/gi;
     let m;
     while ((m = reModern.exec(String(html || ""))) !== null) {
-      const s = parseInt(m[1], 10);
-      const e = parseInt(m[2], 10);
-      const inner = m[3] || "";
+      const s = parseInt(m[1] || m[5], 10);
+      const e = parseInt(m[2] || m[4], 10);
+      const inner = m[3] || m[6] || "";
       const key = s + "x" + e;
       if (seen[key]) continue;
       seen[key] = true;
@@ -457,10 +458,10 @@ export default class extends Extension {
       if (epApiMatch) {
         const sType = /anime/i.test(raw) ? "anime" : "serie";
         const sSlug = epApiMatch[1];
-        const sNum = epApiMatch[2] || epApiMatch[4];
-        const eNum = epApiMatch[3] || epApiMatch[5];
+        const sNum = epApiMatch[2];
+        const eNum = epApiMatch[3];
         const apiUrl = SITE + "/api/episodio/" + sType + "/" + encodeURIComponent(sSlug) + "/" + sNum + "/" + eNum;
-        const apiRes = await this.get(apiUrl, raw);
+        const apiRes = await this.get(apiUrl, raw.split("#")[0]);
         if (apiRes) {
           try {
             const j = typeof apiRes === "string" ? JSON.parse(apiRes) : apiRes;
@@ -469,12 +470,12 @@ export default class extends Extension {
         }
       }
       if (!page) {
-        page = await this.get(raw, SITE + "/");
+        page = await this.get(raw.split("#")[0], SITE + "/");
       }
       if (!page) return this.err("No se pudo abrir la ficha");
       vid = this.vidUrl(page, raw);
       if (!vid) return this.err("Sin servidores disponibles");
-      referer = raw;
+      referer = raw.split("#")[0];
     }
 
     const html = await this.get(vid, referer);
@@ -555,9 +556,10 @@ export default class extends Extension {
 
   async get(url, referer) {
     if (!url) return "";
+    const cleanReferer = (referer || SITE + "/").split("#")[0];
     const headers = {
       "Miru-Url": url,
-      "Referer": referer || SITE + "/",
+      "Referer": cleanReferer,
       "Accept":
         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       "Accept-Language": "es-MX,es;q=0.9,en;q=0.8",
@@ -568,6 +570,13 @@ export default class extends Extension {
       res = await this.request("", { headers });
     } catch (_) {
       return "";
+    }
+    if (res && typeof res === "object") {
+      try {
+        return JSON.stringify(res);
+      } catch (_) {
+        return "";
+      }
     }
     return typeof res === "string" ? res : "";
   }
