@@ -1,6 +1,20 @@
 [
     {
         "author": "YeaniFlix",
+        "description": "Anime en español vía AnimeFLV (Byse y MP4Upload)",
+        "icon": "https://animeflv.at/wp-content/themes/animeflv/assets/img/logo.png",
+        "lang": "es",
+        "license": "MIT",
+        "name": "Anime Premium",
+        "nsfw": "false",
+        "package": "animepremium",
+        "type": "bangumi",
+        "url": "https://raw.githubusercontent.com/yeflixlite/Anime/main/extensions/animepremium.js",
+        "version": "v0.1.0",
+        "webSite": "https://animeflv.at"
+    },
+    {
+        "author": "YeaniFlix",
         "description": "Anime en español (Latino/Castellano) vía Latanime",
         "icon": "https://latanime.org/favicon.ico",
         "lang": "es",
