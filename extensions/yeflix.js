@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         Yeflix
-// @version      v0.2.1
+// @version      v0.2.2
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
@@ -332,10 +332,10 @@ export default class extends Extension {
       try {
         const r = await this.limit(
           this.resolveOne({ server: opt.server, embed: opt.embed }, false),
-          9000,
+          15000,
           null
         );
-        if (r && r.url && !String(r.url).startsWith("error://") && (await this.probe(r))) {
+        if (r && r.url && !String(r.url).startsWith("error://")) {
           result = r;
           break;
         }
@@ -347,10 +347,10 @@ export default class extends Extension {
         try {
           const r = await this.limit(
             this.resolveOne({ server: opt.server, url: opt.url, type: opt.type, headers: opt.headers }, true),
-            9000,
+            15000,
             null
           );
-          if (r && r.url && !String(r.url).startsWith("error://") && (await this.probe(r))) {
+          if (r && r.url && !String(r.url).startsWith("error://")) {
             result = r;
             break;
           }
