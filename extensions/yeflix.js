@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         Yeflix
-// @version      v0.3.0
+// @version      v0.3.2
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
@@ -523,7 +523,13 @@ export default class extends Extension {
       try {
         const r = await this.limit(
           this.resolveOne(
-            { server: opt.server, embed: opt.embed, headers: opt.headers },
+            {
+              server: opt.server,
+              embed: opt.embed,
+              url: opt.url,
+              type: opt.type,
+              headers: opt.headers,
+            },
             false
           ),
           SERVER_TIMEOUT_MS,
@@ -598,6 +604,24 @@ export default class extends Extension {
       const server = opt.server || serverOf(embed);
       let srv = String(server || "").toLowerCase();
       if ((!srv || srv === "manual") && embed) srv = serverOf(embed) || "generic";
+      // Filemoon/Byse: si el catalogo ya trae un HLS directo vigente, se usa
+      // al instante (1 peticion) sin resolver el captcha PoW, que en QuickJS
+      // tarda varios segundos. Si caduco, se resuelve el embed como siempre.
+      if (srv === "filemoon" && opt.url) {
+        const directHeaders = {};
+        if (opt.headers && typeof opt.headers === "object") {
+          for (const k of Object.keys(opt.headers)) {
+            if (opt.headers[k]) directHeaders[k] = String(opt.headers[k]);
+          }
+        }
+        const direct = {
+          type: opt.type || guessType(opt.url),
+          url: this.fix(opt.url),
+          headers: directHeaders,
+          subtitles: [],
+        };
+        if (await this.probe(direct)) return direct;
+      }
       if (embed && srv) {
         const key = srv + "|" + embed;
         const hit = this._resolved[key];
@@ -685,7 +709,20 @@ export default class extends Extension {
       );
       if (!captcha || !captcha.pow_token) return null;
 
-      const solution = this.solvePow(captcha.pow_nonce, captcha.pow_difficulty);
+      let solution = null;
+      if (typeof this.solvePowNative === "function") {
+        try {
+          solution = await this.solvePowNative(
+            captcha.pow_nonce,
+            captcha.pow_difficulty
+          );
+        } catch (_) {
+          solution = null;
+        }
+      }
+      if (solution === null || solution === undefined || solution === "") {
+        solution = this.solvePow(captcha.pow_nonce, captcha.pow_difficulty);
+      }
       if (solution === null) return null;
 
       const verify = await this.jsonPost(
