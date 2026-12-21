@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         Yeflix
-// @version      v0.2.2
+// @version      v0.3.0
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
@@ -12,12 +12,16 @@
 // ==/MiruExtension==
 
 // Yeflix - catalogo propio publicado desde el panel local.
-// Lee catalogo.json y reproduce los enlaces guardados. Si el enlace tiene
-// datos del reproductor (Filemoon/Byse, DoodStream, StreamWish, Voe) o un embed
-// generico, lo resuelve fresco al momento de reproducir; el enlace directo guardado
-// solo se usa como respaldo si existe.
-// Si el titulo trae varios servidores, devuelve X-Servers/X-Primary-Server/X-Language
-// para que la app muestre el selector de servidor e idioma.
+// Lee catalogo.json y reproduce los enlaces guardados resolviendo el embed
+// al momento de reproducir (Filemoon/Byse, DoodStream, StreamWish, Voe o un
+// embed generico). El enlace directo guardado solo se usa como respaldo.
+//
+// Los servidores viven "adentro" del reproductor:
+//   detail() agrupa por idioma (o "Ver" para peliculas sin idioma) y cada
+//   opcion concentra todos los servidores disponibles en servers[].
+//   watch() resuelve el servidor primario por prioridad y devuelve X-Servers
+//   (etiqueta -> token alternativo), X-Primary-Server y X-Language para el
+//   selector y el failover automatico de la app.
 
 const RAW_URL =
   "https://raw.githubusercontent.com/yeflixlite/Anime/main/catalogo.json";
@@ -25,6 +29,7 @@ const RAW_URL =
 const TOKEN_PREFIX = "yeflix://";
 const CACHE_MS = 60 * 1000;
 const RESOLVE_CACHE_MS = 5 * 60 * 1000;
+const SERVER_TIMEOUT_MS = 15000;
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -39,11 +44,28 @@ const VOE_MIRRORS = [
   "rebeccapracticeloss.com",
 ];
 
+// Hosts donde DoodStream atiende /pass_md5 (el embed suele redirigir a uno de
+// ellos; se prueba primero el host del Referer guardado en el catalogo).
+const DOOD_HOSTS = [
+  "my3cloud.com",
+  "ds2play.com",
+  "playmogo.com",
+  "doodstream.com",
+  "dood.wf",
+  "dood.to",
+  "dood.so",
+  "dood.pm",
+  "dood.cx",
+  "dood.la",
+  "dood.sh",
+  "dood.watch",
+];
+
 function guessType(url) {
   const u = String(url || "");
-  if (/\.m3u8(\?|$)/i.test(u) || /m3u8/i.test(u)) return "hls";
-  if (/\.mp4(\?|$)/i.test(u)) return "mp4";
-  if (/^magnet:/i.test(u) || /\.torrent(\?|$)/i.test(u)) return "torrent";
+  if (/\.m3u8(\?|#|$)/i.test(u) || /m3u8/i.test(u)) return "hls";
+  if (/\.mp4(\?|#|$)/i.test(u)) return "mp4";
+  if (/^magnet:/i.test(u) || /\.torrent(\?|#|$)/i.test(u)) return "torrent";
   return "mp4";
 }
 
@@ -52,6 +74,10 @@ const SERVER_LABELS = {
   doodstream: "DoodStream",
   streamwish: "StreamWish",
   voe: "Voe",
+  vidhide: "VidHide",
+  mixdrop: "MixDrop",
+  mp4upload: "MP4Upload",
+  generic: "Servidor",
 };
 
 function makeToken(id, groupIndex, urlIndex, altIndex) {
@@ -76,9 +102,12 @@ function parseToken(token) {
 function serverOf(url) {
   const s = String(url || "").toLowerCase();
   if (/bysedikamoum|byse|filemoon|filemooon|moonplayer/.test(s)) return "filemoon";
-  if (/doodstream|my3cloud|ds2play|playmogo/.test(s)) return "doodstream";
-  if (/streamwish|vsembed|playnixes|hglamioz|medixiru|hglink|streamhg|awish/.test(s)) return "streamwish";
-  if (/voe\.sx|allisonargueworker|v-?o-?e\./.test(s)) return "voe";
+  if (/doodstream|my3cloud|ds2play|playmogo|dood\.(wf|to|so|pm|cx|la|sh|watch|li|yt)/.test(s)) return "doodstream";
+  if (/streamwish|vsembed|playnixes|hglamioz|medixiru|hglink|streamhg|awish|listeamed|streamhide/.test(s)) return "streamwish";
+  if (/voe\.sx|v-?o-?e\.|derricknationtop|johnfullwonder|charlestoughrace|timmaybealready|richardquestionbuilding|nicolehappyoutside|rebeccapracticeloss/.test(s)) return "voe";
+  if (/vidhide|earnvids|morencius|callistanise|minochinos|vsharea/.test(s)) return "vidhide";
+  if (/mixdrop|mxdrop/.test(s)) return "mixdrop";
+  if (/mp4upload/.test(s)) return "mp4upload";
   return "";
 }
 
@@ -91,7 +120,200 @@ function rankServer(server) {
   if (s === "streamwish") return 1;
   if (s === "doodstream") return 2;
   if (s === "voe") return 3;
+  if (s === "vidhide") return 4;
+  if (s === "mixdrop") return 5;
+  if (s === "mp4upload") return 6;
   return 9;
+}
+
+// Reconoce grupos que en realidad son "un servidor" (Filemoon, DoodStream...).
+function serverFromLabel(label) {
+  const s = String(label || "").toLowerCase().trim();
+  if (!s) return "";
+  if (/filemoon|byse|moonplayer/.test(s)) return "filemoon";
+  if (/dood/.test(s)) return "doodstream";
+  if (/stream\s*wish|streamwish|vsembed|listeamed/.test(s)) return "streamwish";
+  if (/\bvoe\b|voe\./.test(s)) return "voe";
+  if (/vidhide|earnvids/.test(s)) return "vidhide";
+  if (/mixdrop/.test(s)) return "mixdrop";
+  if (/mp4upload/.test(s)) return "mp4upload";
+  return "";
+}
+
+function isServerGroup(group) {
+  if (!group) return false;
+  if (serverFromLabel(group.title)) return true;
+  const urls = Array.isArray(group.urls) ? group.urls : [];
+  if (!urls.length) return false;
+  // Grupo cuyo titulo coincide con la etiqueta de todos sus servidores.
+  return urls.every((u) => {
+    const srv = u && (u.server || serverOf(u.embed || u.url || ""));
+    const label = srv && SERVER_LABELS[String(srv).toLowerCase()];
+    return !!label && String(group.title || "").toLowerCase() === label.toLowerCase();
+  });
+}
+
+function languageFromTitle(title) {
+  const t = String(title || "").trim();
+  if (!t || /^ver$/i.test(t)) return "";
+  if (/latino/i.test(t)) return "Español Latino";
+  if (/castellano/i.test(t)) return "Español Castellano";
+  if (/subtitulad|sub\b/i.test(t)) return "Subtitulada";
+  return "";
+}
+
+// Convierte una entrada del catalogo (y su servers[] opcional) en la lista de
+// servidores normalizada (server, embed, url, type, headers).
+function collectServers(entry) {
+  const out = [];
+  const seen = {};
+  const add = (s) => {
+    if (!s) return;
+    const embed = String(s.embed || "").trim();
+    const url = String(s.url || "").trim();
+    if (!embed && !url) return;
+    let server = String(s.server || "").trim().toLowerCase();
+    if (!server || server === "manual") server = serverOf(embed) || serverOf(url);
+    if (!server) server = "generic";
+    const key = server + "|" + (embed || url);
+    if (seen[key]) return;
+    seen[key] = true;
+    out.push({
+      server: server,
+      embed: embed,
+      url: url,
+      type: s.type || guessType(embed || url),
+      headers: s.headers && typeof s.headers === "object" ? s.headers : null,
+    });
+  };
+  if (entry && Array.isArray(entry.servers)) {
+    for (const s of entry.servers) add(s);
+  }
+  if (entry) {
+    add({
+      server: entry.server,
+      embed: entry.embed,
+      url: entry.url,
+      type: entry.type,
+      headers: entry.headers,
+    });
+  }
+  out.sort((a, b) => rankServer(a.server) - rankServer(b.server));
+  return out;
+}
+
+function pushServer(ep, server) {
+  const key = server.server + "|" + (server.embed || server.url);
+  if (ep._seen[key]) return;
+  ep._seen[key] = true;
+  ep.servers.push(server);
+}
+
+// Normaliza los grupos del catalogo:
+// - Grupos por servidor (Filemoon, DoodStream, Voe...) se fusionan en un solo
+//   grupo ("Ver" o el idioma de las entradas) cuyas opciones concentran todos
+//   los servidores en servers[].
+// - Grupos por idioma/temporada se conservan tal cual, completando servers[].
+function normalizeItem(item) {
+  const rawGroups = item && Array.isArray(item.groups) ? item.groups : [];
+  const out = [];
+  const byTitle = {};
+  const ensure = (title) => {
+    const t = String(title || "Ver").trim() || "Ver";
+    if (!byTitle[t]) {
+      byTitle[t] = { title: t, language: "", urls: [], _byName: {} };
+      out.push(byTitle[t]);
+    }
+    return byTitle[t];
+  };
+
+  for (const g of rawGroups) {
+    if (!g) continue;
+    const urls = Array.isArray(g.urls) ? g.urls : [];
+    const serverGroup = isServerGroup(g);
+    let title = g.title || "Ver";
+    if (serverGroup) {
+      const langs = [];
+      for (const u of urls) {
+        const l = u && (u.languageName || "");
+        if (l && langs.indexOf(l) === -1) langs.push(l);
+      }
+      title = langs.length === 1 ? langs[0] : "Ver";
+    }
+    const og = ensure(title);
+    if (!og.language) {
+      const withLang = urls.find((u) => u && u.languageName);
+      og.language = (withLang && withLang.languageName) || languageFromTitle(title);
+    }
+    for (const u of urls) {
+      if (!u) continue;
+      const name =
+        String(u.name || (serverGroup ? "Ver online" : "Reproducir")).trim() ||
+        "Reproducir";
+      let ep = og._byName[name];
+      if (!ep) {
+        ep = { name: name, servers: [], _seen: {} };
+        og._byName[name] = ep;
+        og.urls.push(ep);
+      }
+      for (const s of collectServers(u)) pushServer(ep, s);
+    }
+  }
+
+  for (const g of out) {
+    if (g.title === "Ver" && g.urls.length === 1 && /^reproducir$/i.test(g.urls[0].name)) {
+      g.urls[0].name = "Ver online";
+    }
+    for (const ep of g.urls) {
+      ep.servers.sort((a, b) => rankServer(a.server) - rankServer(b.server));
+      delete ep._seen;
+    }
+    delete g._byName;
+  }
+  return out;
+}
+
+// Compatibilidad con tokens antiguos (cuando detail() devolvia un grupo por
+// servidor). Reconstruye la lista de servidores del episodio juntando los
+// grupos-por-servidor que comparten nombre de episodio.
+function legacyEntry(item, rawGroup, rawUrl) {
+  if (!rawUrl) return null;
+  const ep = { name: String(rawUrl.name || "Reproducir"), servers: [], _seen: {} };
+  for (const s of collectServers(rawUrl)) pushServer(ep, s);
+  if (rawGroup && isServerGroup(rawGroup)) {
+    const rawIndex = (rawGroup.urls || []).indexOf(rawUrl);
+    const groups = item && Array.isArray(item.groups) ? item.groups : [];
+    for (const g of groups) {
+      if (!g || g === rawGroup || !isServerGroup(g)) continue;
+      const list = Array.isArray(g.urls) ? g.urls : [];
+      let match = list.find(
+        (u) => u && String(u.name || "") === String(rawUrl.name || "")
+      );
+      if (!match && rawIndex >= 0 && rawIndex < list.length) match = list[rawIndex];
+      if (match) for (const s of collectServers(match)) pushServer(ep, s);
+    }
+  }
+  ep.servers.sort((a, b) => rankServer(a.server) - rankServer(b.server));
+  delete ep._seen;
+  return ep;
+}
+
+function buildLabels(servers) {
+  const labels = [];
+  const used = {};
+  for (const s of servers || []) {
+    const base =
+      SERVER_LABELS[s.server] ||
+      (s.server
+        ? String(s.server).charAt(0).toUpperCase() + String(s.server).slice(1)
+        : "Servidor");
+    let label = base;
+    let n = 2;
+    while (used[label]) label = base + " #" + n++;
+    used[label] = true;
+    labels.push(label);
+  }
+  return labels;
 }
 
 export default class extends Extension {
@@ -171,6 +393,8 @@ export default class extends Extension {
     }));
   }
 
+  // detail(): grupos por idioma (o "Ver" para peliculas sin idioma). Cada
+  // opcion apunta a una entrada normalizada que incluye todos los servidores.
   async detail(id) {
     const list = await this.loadItems(false);
     const item = list.find((x) => x.id === id);
@@ -182,13 +406,13 @@ export default class extends Extension {
         episodes: [],
       };
     }
-    const groups = Array.isArray(item.groups) ? item.groups : [];
+    const groups = normalizeItem(item);
     const episodes = groups
       .map((g, gi) => ({
-        title: g.title || "Opciones",
+        title: g.title || "Ver",
         urls: (Array.isArray(g.urls) ? g.urls : [])
-          .map((u, ui) => ({
-            name: u.name || "Reproducir",
+          .map((ep, ui) => ({
+            name: ep.name || "Reproducir",
             url: makeToken(item.id, gi, ui),
           }))
           .filter((u) => u.name),
@@ -207,51 +431,163 @@ export default class extends Extension {
     if (parsed) {
       const list = await this.loadItems(false);
       const item = list.find((x) => x.id === parsed.id);
-      const group = item && item.groups ? item.groups[parsed.groupIndex] : null;
-      const entry = group && group.urls ? group.urls[parsed.urlIndex] : null;
-      if (!entry) {
+      if (!item) {
         return { type: "mp4", url: "error://Enlace no disponible" };
       }
-      if (parsed.altIndex !== null) {
-        const alt = Array.isArray(entry.servers) ? entry.servers[parsed.altIndex] : null;
-        if (alt) {
-          const fresh = await this.resolveOne(alt, true);
-          if (fresh) return fresh;
+
+      const groups = normalizeItem(item);
+      const group = groups[parsed.groupIndex];
+      let entry = group && group.urls ? group.urls[parsed.urlIndex] : null;
+      let language = (group && group.language) || "";
+
+      if (!entry) {
+        // Token antiguo: los indices apuntaban a los grupos crudos por servidor.
+        const rawGroups = Array.isArray(item.groups) ? item.groups : [];
+        const rawGroup = rawGroups[parsed.groupIndex];
+        const rawUrl = rawGroup && rawGroup.urls ? rawGroup.urls[parsed.urlIndex] : null;
+        if (!rawUrl) {
+          return { type: "mp4", url: "error://Enlace no disponible" };
         }
+        entry = legacyEntry(item, rawGroup, rawUrl);
+        language = rawUrl.languageName || languageFromTitle(rawGroup.title);
+        if (!entry) {
+          return { type: "mp4", url: "error://Enlace no disponible" };
+        }
+      }
+
+      if (parsed.altIndex !== null) {
+        // La app pide un servidor alternativo concreto (selector o failover).
+        const alt = Array.isArray(entry.servers) ? entry.servers[parsed.altIndex] : null;
+        if (!alt) return { type: "mp4", url: "error://Servidor no disponible" };
+        const fresh = await this.limit(this.resolveOne(alt, true), SERVER_TIMEOUT_MS, null);
+        if (this.okResult(fresh)) return fresh;
         return { type: "mp4", url: "error://Servidor no disponible" };
       }
-      const fresh = await this.resolvePrimary(entry, item.id, parsed.groupIndex, parsed.urlIndex);
-      if (fresh) return fresh;
-      if (entry.url) {
-        const result = {
-          type: entry.type || guessType(entry.url),
-          url: entry.url,
-          subtitles: [],
-        };
-        if (entry.headers && typeof entry.headers === "object") {
-          const h = {};
-          for (const k of Object.keys(entry.headers)) {
-            if (entry.headers[k]) h[k] = String(entry.headers[k]);
-          }
-          if (Object.keys(h).length) result.headers = h;
-        }
-        return result;
-      }
-      return { type: "mp4", url: "error://Enlace no disponible" };
+
+      return await this.resolveEntry(
+        entry,
+        parsed.id,
+        parsed.groupIndex,
+        parsed.urlIndex,
+        language
+      );
     }
+
     if (/^https?:\/\//i.test(String(url || ""))) {
-      const server = serverOf(url);
-      if (server) {
-        const fresh = await this.resolveOne({ server: server, embed: url }, true);
-        if (fresh) return fresh;
+      const src = String(url);
+      if (/\.m3u8(\?|#|$)/i.test(src)) {
+        return { type: "hls", url: src, headers: { "User-Agent": UA }, subtitles: [] };
       }
-      return {
-        type: guessType(url),
-        url: url,
-        subtitles: [],
-      };
+      if (/\.mp4(\?|#|$)/i.test(src)) {
+        return { type: "mp4", url: src, headers: { "User-Agent": UA }, subtitles: [] };
+      }
+      const server = serverOf(src);
+      if (server) {
+        const fresh = await this.limit(
+          this.resolveOne({ server: server, embed: src }, true),
+          SERVER_TIMEOUT_MS,
+          null
+        );
+        if (this.okResult(fresh)) return fresh;
+      }
+      return { type: guessType(src), url: src, subtitles: [] };
     }
     return { type: "mp4", url: "error://Enlace no disponible" };
+  }
+
+  okResult(r) {
+    return !!(r && r.url && !/^(error|about):/i.test(String(r.url)));
+  }
+
+  // Resuelve el servidor primario por prioridad (Filemoon -> StreamWish ->
+  // DoodStream -> Voe) con timeout por servidor y devuelve X-Servers,
+  // X-Primary-Server y X-Language para el selector y el failover de la app.
+  async resolveEntry(entry, itemId, gi, ui, language) {
+    const servers = Array.isArray(entry && entry.servers) ? entry.servers.slice() : [];
+    servers.sort((a, b) => rankServer(a.server) - rankServer(b.server));
+
+    const labels = buildLabels(servers);
+    const map = {};
+    for (let i = 0; i < servers.length; i++) {
+      map[labels[i]] = makeToken(itemId, gi, ui, i);
+    }
+    const lang = String(language || "");
+
+    let result = null;
+    let chosen = -1;
+
+    // 1) Resolucion fresca del embed, en orden de prioridad.
+    for (let i = 0; i < servers.length; i++) {
+      const opt = servers[i];
+      if (!opt.embed) continue;
+      try {
+        const r = await this.limit(
+          this.resolveOne(
+            { server: opt.server, embed: opt.embed, headers: opt.headers },
+            false
+          ),
+          SERVER_TIMEOUT_MS,
+          null
+        );
+        if (this.okResult(r)) {
+          result = r;
+          chosen = i;
+          break;
+        }
+      } catch (_) {}
+    }
+
+    // 2) Respaldo: URL directa guardada en el catalogo (puede estar caducada).
+    if (!result) {
+      for (let i = 0; i < servers.length; i++) {
+        const opt = servers[i];
+        if (!opt.url) continue;
+        try {
+          const r = await this.limit(
+            this.resolveOne(
+              {
+                server: opt.server,
+                url: opt.url,
+                type: opt.type,
+                headers: opt.headers,
+              },
+              true
+            ),
+            SERVER_TIMEOUT_MS,
+            null
+          );
+          if (this.okResult(r)) {
+            result = r;
+            chosen = i;
+            break;
+          }
+        } catch (_) {}
+      }
+    }
+
+    const metaHeaders = {
+      "X-Servers": JSON.stringify(map),
+      "X-Primary-Server": chosen >= 0 ? labels[chosen] : "",
+      "X-Language": lang,
+    };
+
+    if (!result) {
+      // Se devuelven las cabeceras para que la app pueda intentar el failover
+      // servidor por servidor desde X-Servers.
+      return {
+        type: "hls",
+        url: "error://Ningun servidor responde",
+        subtitles: [],
+        headers: metaHeaders,
+      };
+    }
+
+    return {
+      type: result.type,
+      url: result.url,
+      subtitles: result.subtitles || [],
+      headers: Object.assign({}, result.headers || {}, metaHeaders),
+    };
   }
 
   // ---------- Resolver fresco por servidor ----------
@@ -260,7 +596,7 @@ export default class extends Extension {
       if (!opt) return null;
       const embed = this.fix(opt.embed || "");
       const server = opt.server || serverOf(embed);
-      let srv = server || "";
+      let srv = String(server || "").toLowerCase();
       if ((!srv || srv === "manual") && embed) srv = serverOf(embed) || "generic";
       if (embed && srv) {
         const key = srv + "|" + embed;
@@ -270,7 +606,7 @@ export default class extends Extension {
           value = hit.value || null;
         } else {
           if (srv === "filemoon") value = await this.byse(embed);
-          else if (srv === "doodstream") value = await this.dood(embed);
+          else if (srv === "doodstream") value = await this.dood(embed, opt.headers);
           else if (srv === "streamwish") value = await this.streamwish(embed);
           else if (srv === "voe") value = await this.voe(embed);
           else value = await this.generic(embed);
@@ -280,7 +616,7 @@ export default class extends Extension {
           return {
             type: value.type,
             url: this.fix(value.url),
-            subtitles: [],
+            subtitles: value.subtitles || [],
             headers: Object.assign({}, value.headers || {}),
           };
         }
@@ -304,80 +640,6 @@ export default class extends Extension {
     } catch (_) {
       return null;
     }
-  }
-
-  async resolvePrimary(entry, itemId, gi, ui) {
-    const opts = [];
-    const seen = {};
-    const add = (o) => {
-      if (!o) return;
-      const embed = o.embed || "";
-      const server = o.server || serverOf(embed || o.url || "");
-      const key = (server || "") + "|" + (embed || o.url || "");
-      if (seen[key]) return;
-      seen[key] = true;
-      opts.push({ server: server, embed: embed, url: o.url || "", type: o.type || "", headers: o.headers || null });
-    };
-    add({ server: entry.server, embed: entry.embed, url: entry.url, type: entry.type, headers: entry.headers });
-    if (Array.isArray(entry.servers)) {
-      for (const s of entry.servers) add(s);
-    }
-    // Ordenar por prioridad de servidor (Filemoon -> StreamWish -> DoodStream -> Voe)
-    opts.sort((a, b) => rankServer(a.server) - rankServer(b.server));
-
-    // Resolver en orden de prioridad con timeout corto, verificando que el
-    // stream responda de verdad. Se devuelve el primero valido (el "mas rapido").
-    let result = null;
-    for (const opt of opts) {
-      try {
-        const r = await this.limit(
-          this.resolveOne({ server: opt.server, embed: opt.embed }, false),
-          15000,
-          null
-        );
-        if (r && r.url && !String(r.url).startsWith("error://")) {
-          result = r;
-          break;
-        }
-      } catch (_) {}
-    }
-    if (!result) {
-      for (const opt of opts) {
-        if (!opt.url) continue;
-        try {
-          const r = await this.limit(
-            this.resolveOne({ server: opt.server, url: opt.url, type: opt.type, headers: opt.headers }, true),
-            15000,
-            null
-          );
-          if (r && r.url && !String(r.url).startsWith("error://")) {
-            result = r;
-            break;
-          }
-        } catch (_) {}
-      }
-    }
-    if (!result) return null;
-    if (Array.isArray(entry.servers) && entry.servers.length) {
-      const map = {};
-      const used = {};
-      entry.servers.forEach((s, idx) => {
-        const base = SERVER_LABELS[s.server] || s.server || "Servidor";
-        let label = base;
-        let n = 2;
-        while (used[label]) label = base + " #" + n++;
-        used[label] = true;
-        map[label] = makeToken(itemId, gi, ui, idx);
-      });
-      result.headers = Object.assign({}, result.headers || {}, {
-        "X-Servers": JSON.stringify(map),
-        "X-Primary-Server": Object.keys(map)[0] || "",
-        "X-Language": entry.languageName || "",
-      });
-    } else if (entry.languageName) {
-      result.headers = Object.assign({}, result.headers || {}, { "X-Language": entry.languageName });
-    }
-    return result;
   }
 
   // ---- Archivo: Byse / Filemoon (API con captcha PoW) ----
@@ -477,85 +739,151 @@ export default class extends Extension {
     }
   }
 
+  // Prueba de trabajo de Byse (sha256-leading-zero-bits). Version optimizada:
+  // estado en variables escalares y mix en linea (mismo resultado, ~5x mas
+  // rapida que la version con arrays y funciones auxiliares, clave en QuickJS).
   solvePow(nonce, difficulty) {
     try {
       if (!nonce) return null;
       const d = Number(difficulty) || 0;
       if (d <= 0) return "0";
-      const be = 512, lt = be - 1, dr = 2, lr = 2654435761, hr = 2246822519;
-      const rot = (t, e) => ((t << e) | (t >>> (32 - e))) >>> 0;
-      const mul = (t, e) => Math.imul(t, e) >>> 0;
-      const mix = (t) => {
-        t[0] = (t[0] + t[1]) >>> 0;
-        t[3] = rot(t[3] ^ t[0], 16);
-        t[2] = (t[2] + t[3]) >>> 0;
-        t[1] = rot(t[1] ^ t[2], 12);
-        t[0] = (t[0] + t[1]) >>> 0;
-        t[3] = rot(t[3] ^ t[0], 8);
-        t[2] = (t[2] + t[3]) >>> 0;
-        t[1] = rot(t[1] ^ t[2], 7);
-      };
-      const hash = (t) => {
-        const e = new Uint32Array([1779033703, 3144134277, 1013904242, 2773480762]);
-        for (let i = 0; i < t.length; i++) {
-          e[0] = (e[0] + t[i]) >>> 0;
-          e[0] = rot(e[0], 7);
-          mix(e);
-        }
-        for (let i = 0; i < 8; i++) mix(e);
-        const r = new Uint32Array(be);
-        for (let i = 0; i < be; i++) {
-          mix(e);
-          r[i] = (e[0] ^ e[2]) >>> 0;
-        }
-        for (let i = 0; i < dr; i++) {
-          for (let s = 0; s < be; s++) {
-            const a = r[s] & lt;
-            let c = (r[s] + r[a]) >>> 0;
-            c = rot(c, 13);
-            c = (c ^ mul(r[(s + 1) & lt], lr)) >>> 0;
-            r[s] = c;
-            e[0] = (e[0] ^ c) >>> 0;
-            mix(e);
-          }
-        }
-        const n = new Uint32Array(8);
-        const o = be / 8;
-        for (let i = 0; i < 8; i++) {
-          mix(e);
-          let s = e[0];
-          const a = i * o;
-          for (let c = 0; c < o; c++) {
-            const v = r[a + c];
-            s = (s + v) >>> 0;
-            s = rot(s, 5);
-            s = (s ^ mul(v, hr)) >>> 0;
-          }
-          n[i] = (s ^ e[2]) >>> 0;
-        }
-        return n;
-      };
-      const bits = (t) => {
-        let b = 0;
-        for (let i = 0; i < t.length; i++) {
-          if (t[i] === 0) {
-            b += 32;
-            continue;
-          }
-          return b + Math.clz32(t[i]);
-        }
-        return b;
-      };
-      const bytes = (s) => {
-        const a = new Uint8Array(s.length);
-        for (let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i) & 255;
-        return a;
-      };
+      const lr = 2654435761;
+      const hr = 2246822519;
+      const sbox = new Uint32Array(512);
       const prefix = nonce + ":";
+      const plen = prefix.length;
+      const buf = new Uint8Array(plen + 16);
+      for (let i = 0; i < plen; i++) buf[i] = prefix.charCodeAt(i) & 255;
       const deadline = Date.now() + 18000;
+
       for (let s = 0; s < 3000000; s++) {
-        if (bits(hash(bytes(prefix + s))) >= d) return String(s);
-        if ((s & 2047) === 2047 && Date.now() > deadline) return null;
+        // Escribe el contador decimal en el buffer.
+        let v = s;
+        let n = 0;
+        if (v === 0) {
+          buf[plen] = 48;
+          n = 1;
+        } else {
+          const tmp = [];
+          while (v > 0) {
+            tmp.push(48 + (v % 10));
+            v = Math.floor(v / 10);
+          }
+          for (let i = tmp.length - 1; i >= 0; i--) buf[plen + n++] = tmp[i];
+        }
+        const len = plen + n;
+
+        let e0 = 1779033703;
+        let e1 = 3144134277;
+        let e2 = 1013904242;
+        let e3 = 2773480762;
+
+        for (let i = 0; i < len; i++) {
+          e0 = (e0 + buf[i]) >>> 0;
+          e0 = ((e0 << 7) | (e0 >>> 25)) >>> 0;
+          e0 = (e0 + e1) >>> 0;
+          e3 = (e3 ^ e0) >>> 0;
+          e3 = ((e3 << 16) | (e3 >>> 16)) >>> 0;
+          e2 = (e2 + e3) >>> 0;
+          e1 = (e1 ^ e2) >>> 0;
+          e1 = ((e1 << 12) | (e1 >>> 20)) >>> 0;
+          e0 = (e0 + e1) >>> 0;
+          e3 = (e3 ^ e0) >>> 0;
+          e3 = ((e3 << 8) | (e3 >>> 24)) >>> 0;
+          e2 = (e2 + e3) >>> 0;
+          e1 = (e1 ^ e2) >>> 0;
+          e1 = ((e1 << 7) | (e1 >>> 25)) >>> 0;
+        }
+        for (let i = 0; i < 8; i++) {
+          e0 = (e0 + e1) >>> 0;
+          e3 = (e3 ^ e0) >>> 0;
+          e3 = ((e3 << 16) | (e3 >>> 16)) >>> 0;
+          e2 = (e2 + e3) >>> 0;
+          e1 = (e1 ^ e2) >>> 0;
+          e1 = ((e1 << 12) | (e1 >>> 20)) >>> 0;
+          e0 = (e0 + e1) >>> 0;
+          e3 = (e3 ^ e0) >>> 0;
+          e3 = ((e3 << 8) | (e3 >>> 24)) >>> 0;
+          e2 = (e2 + e3) >>> 0;
+          e1 = (e1 ^ e2) >>> 0;
+          e1 = ((e1 << 7) | (e1 >>> 25)) >>> 0;
+        }
+        for (let i = 0; i < 512; i++) {
+          e0 = (e0 + e1) >>> 0;
+          e3 = (e3 ^ e0) >>> 0;
+          e3 = ((e3 << 16) | (e3 >>> 16)) >>> 0;
+          e2 = (e2 + e3) >>> 0;
+          e1 = (e1 ^ e2) >>> 0;
+          e1 = ((e1 << 12) | (e1 >>> 20)) >>> 0;
+          e0 = (e0 + e1) >>> 0;
+          e3 = (e3 ^ e0) >>> 0;
+          e3 = ((e3 << 8) | (e3 >>> 24)) >>> 0;
+          e2 = (e2 + e3) >>> 0;
+          e1 = (e1 ^ e2) >>> 0;
+          e1 = ((e1 << 7) | (e1 >>> 25)) >>> 0;
+          sbox[i] = (e0 ^ e2) >>> 0;
+        }
+        for (let round = 0; round < 2; round++) {
+          for (let si = 0; si < 512; si++) {
+            const a = sbox[si] & 511;
+            let c = (sbox[si] + sbox[a]) >>> 0;
+            c = ((c << 13) | (c >>> 19)) >>> 0;
+            c = (c ^ Math.imul(sbox[(si + 1) & 511], lr)) >>> 0;
+            sbox[si] = c;
+            e0 = (e0 ^ c) >>> 0;
+            e0 = (e0 + e1) >>> 0;
+            e3 = (e3 ^ e0) >>> 0;
+            e3 = ((e3 << 16) | (e3 >>> 16)) >>> 0;
+            e2 = (e2 + e3) >>> 0;
+            e1 = (e1 ^ e2) >>> 0;
+            e1 = ((e1 << 12) | (e1 >>> 20)) >>> 0;
+            e0 = (e0 + e1) >>> 0;
+            e3 = (e3 ^ e0) >>> 0;
+            e3 = ((e3 << 8) | (e3 >>> 24)) >>> 0;
+            e2 = (e2 + e3) >>> 0;
+            e1 = (e1 ^ e2) >>> 0;
+            e1 = ((e1 << 7) | (e1 >>> 25)) >>> 0;
+          }
+        }
+
+        let bitsCount = 0;
+        let ok = false;
+        for (let i = 0; i < 8; i++) {
+          e0 = (e0 + e1) >>> 0;
+          e3 = (e3 ^ e0) >>> 0;
+          e3 = ((e3 << 16) | (e3 >>> 16)) >>> 0;
+          e2 = (e2 + e3) >>> 0;
+          e1 = (e1 ^ e2) >>> 0;
+          e1 = ((e1 << 12) | (e1 >>> 20)) >>> 0;
+          e0 = (e0 + e1) >>> 0;
+          e3 = (e3 ^ e0) >>> 0;
+          e3 = ((e3 << 8) | (e3 >>> 24)) >>> 0;
+          e2 = (e2 + e3) >>> 0;
+          e1 = (e1 ^ e2) >>> 0;
+          e1 = ((e1 << 7) | (e1 >>> 25)) >>> 0;
+          let acc = e0;
+          const a = i * 64;
+          for (let c = 0; c < 64; c++) {
+            const val = sbox[a + c];
+            acc = (acc + val) >>> 0;
+            acc = ((acc << 5) | (acc >>> 27)) >>> 0;
+            acc = (acc ^ Math.imul(val, hr)) >>> 0;
+          }
+          const word = (acc ^ e2) >>> 0;
+          if (word === 0) {
+            bitsCount += 32;
+            if (bitsCount >= d) {
+              ok = true;
+              break;
+            }
+          } else {
+            bitsCount += Math.clz32(word);
+            if (bitsCount >= d) ok = true;
+            break;
+          }
+        }
+        if (ok) return String(s);
+        if ((s & 255) === 255 && Date.now() > deadline) return null;
       }
       return null;
     } catch (_) {
@@ -809,29 +1137,75 @@ export default class extends Extension {
   }
 
   // ---- DoodStream ----
-  async dood(embed) {
+  // El embed suele redirigir a otro host (p. ej. my3cloud.com). El runtime de
+  // la app no expone la URL final, asi que se prueba /pass_md5 contra el host
+  // del Referer guardado, el del embed y mirrors conocidos.
+  async dood(embed, optHeaders) {
     try {
       const src = this.fix(embed);
-      let page = await this.request("", {
-        headers: { "Miru-Url": src, "Referer": "https://google.com/", "User-Agent": UA },
-      });
+      if (!src) return null;
+      let page = "";
+      try {
+        page = await this.request("", {
+          headers: {
+            "Miru-Url": src,
+            "Referer": "https://google.com/",
+            "User-Agent": UA,
+            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+          },
+        });
+      } catch (_) {
+        return null;
+      }
       if (typeof page !== "string" || page.indexOf("/pass_md5/") === -1) return null;
-      const host = (src.match(/^https?:\/\/[^\/]+/) || [""])[0];
       const after = page.split("/pass_md5/")[1] || "";
       const md5 = after.split(/['")\s]/)[0];
       if (!md5) return null;
       const token = md5.split("/").pop();
-      const base = await this.request("", {
-        headers: {
-          "Miru-Url": host + "/pass_md5/" + md5,
-          "Referer": src,
-          "X-Requested-With": "XMLHttpRequest",
-          "User-Agent": UA,
-        },
-      });
-      if (typeof base !== "string" || !base || base.indexOf("RELOAD") !== -1) return null;
-      const url = base.replace(/\s+$/, "") + this.rnd(10) + "?token=" + token + "&expiry=" + Date.now();
-      return { type: "mp4", url: url, headers: { Referer: host + "/", "User-Agent": UA }, subtitles: [] };
+      if (!token) return null;
+
+      const hosts = [];
+      const addHost = (h) => {
+        const o = this.originOf(h);
+        if (o && hosts.indexOf(o) === -1) hosts.push(o);
+      };
+      if (optHeaders && typeof optHeaders === "object") {
+        addHost(optHeaders.Referer || optHeaders.referer || "");
+      }
+      addHost(src);
+      for (const h of DOOD_HOSTS) {
+        addHost("https://" + h);
+        if (hosts.length >= 6) break;
+      }
+
+      for (const host of hosts) {
+        let base = "";
+        try {
+          base = await this.request("", {
+            headers: {
+              "Miru-Url": host + "/pass_md5/" + md5,
+              "Referer": src,
+              "X-Requested-With": "XMLHttpRequest",
+              "Accept": "*/*",
+              "User-Agent": UA,
+            },
+          });
+        } catch (_) {
+          continue;
+        }
+        if (typeof base !== "string") continue;
+        base = base.trim();
+        if (!base || !/^https?:\/\//i.test(base)) continue;
+        if (/RELOAD|not found/i.test(base)) continue;
+        const url = base + this.rnd(10) + "?token=" + token + "&expiry=" + Date.now();
+        return {
+          type: "mp4",
+          url: url,
+          headers: { Referer: host + "/", "User-Agent": UA },
+          subtitles: [],
+        };
+      }
+      return null;
     } catch (_) {
       return null;
     }
@@ -850,8 +1224,12 @@ export default class extends Extension {
       const seen = {};
       let html = "";
       let origin = this.originOf(src);
+      // Presupuesto total de Voe (incluye resolver el reto Altcha) para no
+      // exceder el timeout de servidor (15 s).
+      const deadline = Date.now() + 13000;
       for (const h of hosts) {
         if (seen[h]) continue;
+        if (Date.now() > deadline) break;
         seen[h] = true;
         let pageUrl = "https://" + h + "/e/" + id + search;
         let res = "";
@@ -879,7 +1257,7 @@ export default class extends Extension {
           origin = this.originOf(pageUrl) || origin;
         }
         if (res.indexOf("altcha-widget") !== -1 || /Confirm you/i.test(res)) {
-          const solved = await this.voeAltcha(pageUrl, res);
+          const solved = await this.voeAltcha(pageUrl, res, deadline);
           if (!solved) continue;
           res = solved;
           origin = this.originOf(pageUrl) || origin;
@@ -916,9 +1294,8 @@ export default class extends Extension {
     }
   }
 
-  async voeAltcha(pageUrl, html) {
+  async voeAltcha(pageUrl, html, deadline) {
     try {
-      if (typeof CryptoJS === "undefined" || !CryptoJS.PBKDF2) return "";
       const csrf = (html.match(/name=["']_token["']\s+value=["']([^"']+)["']/i) || [])[1] || "";
       const chUrl = (html.match(/<altcha-widget[^>]*\schallenge=["']([^"']+)["']/i) || [])[1] || "";
       if (!chUrl) return "";
@@ -927,23 +1304,54 @@ export default class extends Extension {
       const p = ch && ch.parameters;
       if (!p || !p.nonce || !p.salt || !p.keyPrefix || !ch.signature) return "";
       const algo = String(p.algorithm || "");
-      const hasher = /512/i.test(algo) ? CryptoJS.algo.SHA512 : /384/i.test(algo) ? CryptoJS.algo.SHA384 : CryptoJS.algo.SHA256;
-      const prefix = String(p.keyPrefix || "").toLowerCase();
+      const host = this.originOf(pageUrl);
+      const limit = deadline || Date.now() + 12000;
       const cost = Number(p.cost) || 10000;
-      const keyWords = Math.max(1, Math.round((Number(p.keyLength) || 32) / 4));
-      const salt = CryptoJS.enc.Hex.parse(p.salt);
+      const keyLen = Number(p.keyLength) || 32;
       const start = Date.now();
       let sol = null;
-      for (let n = 0; n < 5000; n++) {
-        const ctr = (n >>> 0).toString(16).padStart(8, "0");
-        const pass = CryptoJS.enc.Hex.parse(p.nonce + ctr);
-        const dk = CryptoJS.PBKDF2(pass, salt, { keySize: keyWords, iterations: cost, hasher: hasher });
-        const hex = dk.toString(CryptoJS.enc.Hex);
-        if (!prefix || hex.indexOf(prefix) === 0) {
-          sol = { counter: n, derivedKey: hex, time: Date.now() - start };
-          break;
+      if (!/384|512/i.test(algo)) {
+        // Altcha PBKDF2/SHA-256 con implementacion propia rapida (sin CryptoJS:
+        // su PBKDF2 puro es ~10x mas lento en el runtime de la app y agotaba
+        // el tiempo antes de probar suficientes contadores).
+        const solved = this.pbkdf2Sha256Prefix(
+          p.nonce,
+          p.salt,
+          cost,
+          keyLen,
+          String(p.keyPrefix || "").toLowerCase(),
+          limit
+        );
+        if (solved === null) return "";
+        if (solved) {
+          sol = {
+            counter: solved.counter,
+            derivedKey: solved.derivedKey,
+            time: Date.now() - start,
+          };
         }
-        if ((n & 15) === 15 && Date.now() - start > 8000) break;
+      }
+      if (!sol && /384|512/i.test(algo)) {
+        if (typeof CryptoJS === "undefined" || !CryptoJS.PBKDF2) return "";
+        const hasher = /512/i.test(algo) ? CryptoJS.algo.SHA512 : CryptoJS.algo.SHA384;
+        const prefix = String(p.keyPrefix || "").toLowerCase();
+        const keyWords = Math.max(1, Math.round(keyLen / 4));
+        const salt = CryptoJS.enc.Hex.parse(p.salt);
+        for (let n = 0; n < 2000; n++) {
+          const ctr = (n >>> 0).toString(16).padStart(8, "0");
+          const pass = CryptoJS.enc.Hex.parse(p.nonce + ctr);
+          const dk = CryptoJS.PBKDF2(pass, salt, {
+            keySize: keyWords,
+            iterations: cost,
+            hasher: hasher,
+          });
+          const hex = dk.toString(CryptoJS.enc.Hex);
+          if (!prefix || hex.indexOf(prefix) === 0) {
+            sol = { counter: n, derivedKey: hex, time: Date.now() - start };
+            break;
+          }
+          if (Date.now() > limit) break;
+        }
       }
       if (!sol) return "";
       const payload = this.b64ascii(
@@ -956,7 +1364,7 @@ export default class extends Extension {
         headers: {
           "Miru-Url": pageUrl,
           "Referer": pageUrl,
-          "Origin": this.originOf(pageUrl),
+          "Origin": host,
           "Content-Type": "application/x-www-form-urlencoded",
           "User-Agent": UA,
         },
@@ -964,6 +1372,206 @@ export default class extends Extension {
       return typeof res === "string" ? res : "";
     } catch (_) {
       return "";
+    }
+  }
+
+  // PBKDF2-HMAC-SHA256 enfocado en Altcha: busca el primer contador cuyo
+  // derivedKey empiece con keyPrefix. Solo calcula el primer bloque SHA-256
+  // (keyLength <= 32) y reutiliza los midstates de ipad/opad, reduciendo cada
+  // iteracion a 2 compresiones SHA-256. Devuelve:
+  //   { counter, derivedKey } si encuentra solucion,
+  //   null si vence el deadline, undefined si los parametros no son soportados.
+  pbkdf2Sha256Prefix(nonceHex, saltHex, cost, keyLen, prefixHex, deadline) {
+    try {
+      const K = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+      ];
+      const W = new Uint32Array(64);
+      const compress = (state, block) => {
+        for (let i = 0; i < 16; i++) {
+          W[i] =
+            ((block[i * 4] << 24) |
+              (block[i * 4 + 1] << 16) |
+              (block[i * 4 + 2] << 8) |
+              block[i * 4 + 3]) |
+            0;
+        }
+        for (let i = 16; i < 64; i++) {
+          const a = W[i - 15];
+          const b = W[i - 2];
+          const s0 = ((a >>> 7) | (a << 25)) ^ ((a >>> 18) | (a << 14)) ^ (a >>> 3);
+          const s1 = ((b >>> 17) | (b << 15)) ^ ((b >>> 19) | (b << 13)) ^ (b >>> 10);
+          W[i] = (W[i - 16] + s0 + W[i - 7] + s1) | 0;
+        }
+        let a = state[0];
+        let b = state[1];
+        let c = state[2];
+        let d = state[3];
+        let e = state[4];
+        let f = state[5];
+        let g = state[6];
+        let h = state[7];
+        for (let i = 0; i < 64; i++) {
+          const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+          const ch = (e & f) ^ (~e & g);
+          const t1 = (h + S1 + ch + K[i] + W[i]) | 0;
+          const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+          const maj = (a & b) ^ (a & c) ^ (b & c);
+          const t2 = (S0 + maj) | 0;
+          h = g;
+          g = f;
+          f = e;
+          e = (d + t1) | 0;
+          d = c;
+          c = b;
+          b = a;
+          a = (t1 + t2) | 0;
+        }
+        state[0] = (state[0] + a) | 0;
+        state[1] = (state[1] + b) | 0;
+        state[2] = (state[2] + c) | 0;
+        state[3] = (state[3] + d) | 0;
+        state[4] = (state[4] + e) | 0;
+        state[5] = (state[5] + f) | 0;
+        state[6] = (state[6] + g) | 0;
+        state[7] = (state[7] + h) | 0;
+      };
+      const bytes = (hex) => {
+        const s = String(hex || "");
+        const arr = [];
+        for (let i = 0; i < s.length; i += 2) {
+          arr.push(parseInt(s.substr(i, 2), 16) || 0);
+        }
+        return new Uint8Array(arr);
+      };
+      const nonce = bytes(nonceHex);
+      const salt = bytes(saltHex);
+      const prefix = bytes(prefixHex);
+      if (
+        keyLen <= 0 ||
+        keyLen > 32 ||
+        nonce.length + 4 > 64 ||
+        salt.length + 4 > 51
+      ) {
+        return undefined;
+      }
+      const initState = new Uint32Array([
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+      ]);
+      const innerMid = new Uint32Array(8);
+      const outerMid = new Uint32Array(8);
+      const block = new Uint8Array(64);
+      const st = new Uint32Array(8);
+      const u = new Uint32Array(8);
+      const acc = new Uint32Array(8);
+      const tmp = new Uint32Array(8);
+      const out = new Uint8Array(keyLen);
+
+      for (let counter = 0; ; counter++) {
+        const ctr = [
+          (counter >>> 24) & 255,
+          (counter >>> 16) & 255,
+          (counter >>> 8) & 255,
+          counter & 255,
+        ];
+        for (let i = 0; i < 64; i++) block[i] = 0x36;
+        for (let i = 0; i < nonce.length; i++) block[i] ^= nonce[i];
+        for (let i = 0; i < 4; i++) block[nonce.length + i] ^= ctr[i];
+        innerMid.set(initState);
+        compress(innerMid, block);
+        for (let i = 0; i < 64; i++) block[i] = 0x5c;
+        for (let i = 0; i < nonce.length; i++) block[i] ^= nonce[i];
+        for (let i = 0; i < 4; i++) block[nonce.length + i] ^= ctr[i];
+        outerMid.set(initState);
+        compress(outerMid, block);
+
+        let first = true;
+        for (let iter = 0; iter < cost; iter++) {
+          let msgLen;
+          if (first) {
+            first = false;
+            for (let i = 0; i < 64; i++) block[i] = 0;
+            for (let i = 0; i < salt.length; i++) block[i] = salt[i];
+            block[salt.length] = 0;
+            block[salt.length + 1] = 0;
+            block[salt.length + 2] = 0;
+            block[salt.length + 3] = 1;
+            block[salt.length + 4] = 0x80;
+            msgLen = 64 + salt.length + 4;
+          } else {
+            for (let i = 0; i < 8; i++) {
+              block[i * 4] = (u[i] >>> 24) & 255;
+              block[i * 4 + 1] = (u[i] >>> 16) & 255;
+              block[i * 4 + 2] = (u[i] >>> 8) & 255;
+              block[i * 4 + 3] = u[i] & 255;
+            }
+            block[32] = 0x80;
+            for (let i = 33; i < 56; i++) block[i] = 0;
+            msgLen = 64 + 32;
+          }
+          const bits = msgLen * 8;
+          block[60] = (bits >>> 24) & 255;
+          block[61] = (bits >>> 16) & 255;
+          block[62] = (bits >>> 8) & 255;
+          block[63] = bits & 255;
+          st.set(innerMid);
+          compress(st, block);
+
+          for (let i = 0; i < 8; i++) {
+            block[i * 4] = (st[i] >>> 24) & 255;
+            block[i * 4 + 1] = (st[i] >>> 16) & 255;
+            block[i * 4 + 2] = (st[i] >>> 8) & 255;
+            block[i * 4 + 3] = st[i] & 255;
+          }
+          block[32] = 0x80;
+          for (let i = 33; i < 56; i++) block[i] = 0;
+          block[56] = 0;
+          block[57] = 0;
+          block[58] = 0;
+          block[59] = 0;
+          block[60] = 0;
+          block[61] = 0;
+          block[62] = 3;
+          block[63] = 0;
+          tmp.set(outerMid);
+          compress(tmp, block);
+          if (iter === 0) {
+            u.set(tmp);
+            acc.set(tmp);
+          } else {
+            u.set(tmp);
+            for (let i = 0; i < 8; i++) acc[i] ^= tmp[i];
+          }
+        }
+        for (let i = 0; i < keyLen; i++) {
+          out[i] = (acc[i >> 2] >>> (24 - (i & 3) * 8)) & 255;
+        }
+        let ok = true;
+        for (let i = 0; i < prefix.length; i++) {
+          if (out[i] !== prefix[i]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          let hex = "";
+          for (let i = 0; i < keyLen; i++) {
+            hex += (out[i] < 16 ? "0" : "") + out[i].toString(16);
+          }
+          return { counter: counter, derivedKey: hex };
+        }
+        if (Date.now() > deadline) return null;
+      }
+    } catch (_) {
+      return undefined;
     }
   }
 
@@ -1006,7 +1614,9 @@ export default class extends Extension {
   }
 
   // ---- utilidades ----
-  // Timeout de una promesa (como en Pelis Premium).
+  // Timeout de una promesa (como en Pelis Premium). En los runtimes de la app
+  // (QuickJS/JSC) no existe setTimeout: ahi se resuelve con el propio error de
+  // la peticion y el limite se ignora sin romper nada.
   limit(p, ms, fallback) {
     const done = Promise.resolve(p).catch(() => fallback);
     if (typeof setTimeout !== "function") return done;
