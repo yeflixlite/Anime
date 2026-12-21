@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         Yeflix
-// @version      v0.3.2
+// @version      v0.3.3
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
@@ -43,6 +43,39 @@ const VOE_MIRRORS = [
   "nicolehappyoutside.com",
   "rebeccapracticeloss.com",
 ];
+
+// StreamWish rota dominios: streamwish.to y hglink.to cargan /main.js y
+// redirigen a estos hosts, que son los que sirven el reproductor clasico.
+const STREAMWISH_MIRRORS = [
+  "hanerix.com",
+  "audinifer.com",
+  "vibuxer.com",
+  "hgplaycdn.com",
+  "playnixes.com",
+  "hglamioz.com",
+  "medixiru.com",
+  "niramirus.com",
+];
+
+const VOE_OPTION_RE =
+  /voe\.sx|v-?o-?e\.|derricknationtop|johnfullwonder|charlestoughrace|timmaybealready|richardquestionbuilding|nicolehappyoutside|rebeccapracticeloss|allisonargueworker|reitshof/i;
+
+// Solo los items de gnula.life tienen Voe bloqueado por ALTCHA. CineCalidad y
+// el resto conservan Voe como servidor alternativo.
+function isGnulaItem(item) {
+  const src = String((item && item.sourceUrl) || "");
+  const host = ((src.match(/^https?:\/\/([^\/?#]+)/i) || [])[1] || "")
+    .toLowerCase()
+    .replace(/^www\./, "")
+    .replace(/:\d+$/, "");
+  return host === "gnula.life" || host.endsWith(".gnula.life");
+}
+
+function isVoeOption(server, embed, url) {
+  const s = String(server || "").toLowerCase().trim();
+  if (s === "voe") return true;
+  return VOE_OPTION_RE.test(String(embed || "") + " " + String(url || ""));
+}
 
 // Hosts donde DoodStream atiende /pass_md5 (el embed suele redirigir a uno de
 // ellos; se prueba primero el host del Referer guardado en el catalogo).
@@ -103,7 +136,7 @@ function serverOf(url) {
   const s = String(url || "").toLowerCase();
   if (/bysedikamoum|byse|filemoon|filemooon|moonplayer/.test(s)) return "filemoon";
   if (/doodstream|my3cloud|ds2play|playmogo|dood\.(wf|to|so|pm|cx|la|sh|watch|li|yt)/.test(s)) return "doodstream";
-  if (/streamwish|vsembed|playnixes|hglamioz|medixiru|hglink|streamhg|awish|listeamed|streamhide/.test(s)) return "streamwish";
+  if (/streamwish|playnixes|hglamioz|medixiru|hglink|streamhg|awish|listeamed|streamhide|hanerix|audinifer|vibuxer|hgplaycdn|niramirus|dhcplay|hgcloud/.test(s)) return "streamwish";
   if (/voe\.sx|v-?o-?e\.|derricknationtop|johnfullwonder|charlestoughrace|timmaybealready|richardquestionbuilding|nicolehappyoutside|rebeccapracticeloss/.test(s)) return "voe";
   if (/vidhide|earnvids|morencius|callistanise|minochinos|vsharea/.test(s)) return "vidhide";
   if (/mixdrop|mxdrop/.test(s)) return "mixdrop";
@@ -132,7 +165,7 @@ function serverFromLabel(label) {
   if (!s) return "";
   if (/filemoon|byse|moonplayer/.test(s)) return "filemoon";
   if (/dood/.test(s)) return "doodstream";
-  if (/stream\s*wish|streamwish|vsembed|listeamed/.test(s)) return "streamwish";
+  if (/stream\s*wish|streamwish|listeamed/.test(s)) return "streamwish";
   if (/\bvoe\b|voe\./.test(s)) return "voe";
   if (/vidhide|earnvids/.test(s)) return "vidhide";
   if (/mixdrop/.test(s)) return "mixdrop";
@@ -164,9 +197,10 @@ function languageFromTitle(title) {
 
 // Convierte una entrada del catalogo (y su servers[] opcional) en la lista de
 // servidores normalizada (server, embed, url, type, headers).
-function collectServers(entry) {
+function collectServers(entry, opts) {
   const out = [];
   const seen = {};
+  const dropVoe = !!(opts && opts.dropVoe);
   const add = (s) => {
     if (!s) return;
     const embed = String(s.embed || "").trim();
@@ -175,6 +209,7 @@ function collectServers(entry) {
     let server = String(s.server || "").trim().toLowerCase();
     if (!server || server === "manual") server = serverOf(embed) || serverOf(url);
     if (!server) server = "generic";
+    if (dropVoe && (server === "voe" || isVoeOption(s.server, embed, url))) return;
     const key = server + "|" + (embed || url);
     if (seen[key]) return;
     seen[key] = true;
@@ -216,6 +251,7 @@ function pushServer(ep, server) {
 // - Grupos por idioma/temporada se conservan tal cual, completando servers[].
 function normalizeItem(item) {
   const rawGroups = item && Array.isArray(item.groups) ? item.groups : [];
+  const dropVoe = isGnulaItem(item);
   const out = [];
   const byTitle = {};
   const ensure = (title) => {
@@ -256,7 +292,7 @@ function normalizeItem(item) {
         og._byName[name] = ep;
         og.urls.push(ep);
       }
-      for (const s of collectServers(u)) pushServer(ep, s);
+      for (const s of collectServers(u, { dropVoe })) pushServer(ep, s);
     }
   }
 
@@ -278,8 +314,9 @@ function normalizeItem(item) {
 // grupos-por-servidor que comparten nombre de episodio.
 function legacyEntry(item, rawGroup, rawUrl) {
   if (!rawUrl) return null;
+  const dropVoe = isGnulaItem(item);
   const ep = { name: String(rawUrl.name || "Reproducir"), servers: [], _seen: {} };
-  for (const s of collectServers(rawUrl)) pushServer(ep, s);
+  for (const s of collectServers(rawUrl, { dropVoe })) pushServer(ep, s);
   if (rawGroup && isServerGroup(rawGroup)) {
     const rawIndex = (rawGroup.urls || []).indexOf(rawUrl);
     const groups = item && Array.isArray(item.groups) ? item.groups : [];
@@ -290,7 +327,7 @@ function legacyEntry(item, rawGroup, rawUrl) {
         (u) => u && String(u.name || "") === String(rawUrl.name || "")
       );
       if (!match && rawIndex >= 0 && rawIndex < list.length) match = list[rawIndex];
-      if (match) for (const s of collectServers(match)) pushServer(ep, s);
+      if (match) for (const s of collectServers(match, { dropVoe })) pushServer(ep, s);
     }
   }
   ep.servers.sort((a, b) => rankServer(a.server) - rankServer(b.server));
@@ -972,7 +1009,9 @@ export default class extends Extension {
     return CryptoJS.enc.Base64.parse(v);
   }
 
-  // ---- StreamWish (mirrors con reproductor clasico) ----
+  // ---- StreamWish (hosts activos con reproductor clasico) ----
+  // El embed puede venir de streamwish.to, hglink.to, audinifer o cualquier
+  // host de StreamWish: se extrae el ID y se prueba con los hosts activos.
   async streamwish(embed) {
     try {
       const src = this.fix(embed);
@@ -980,32 +1019,16 @@ export default class extends Extension {
       const id = (clean.split("?")[0].split("/").filter(Boolean).pop() || "").replace(/\.html?$/i, "");
       if (!id) return null;
       const search = (clean.match(/\?[^#]*/) || [""])[0];
-      const own = (this.originOf(src) || "")
-        .replace(/^https?:\/\//i, "")
-        .replace(/^www\./i, "")
-        .replace(/\/.*$/, "")
-        .toLowerCase();
       const hosts = [];
       const add = (h) => {
-        h = String(h || "").toLowerCase();
+        h = String(h || "").toLowerCase().trim();
         if (h && hosts.indexOf(h) === -1) hosts.push(h);
       };
-      if (own && !/^(streamwish\.to|hglink\.to|streamhg\.com)$/i.test(own)) add(own);
-      add("playnixes.com");
-      add("hglamioz.com");
-      add("medixiru.com");
-      if (own) add(own);
-      add("streamwish.to");
+      for (const h of STREAMWISH_MIRRORS) add(h);
       for (const host of hosts) {
-        let page = "https://" + host + "/e/" + id + search;
-        let html = await this.swGet(page, "https://www.google.com/");
+        const page = "https://" + host + "/e/" + id + search;
+        const html = await this.swGet(page, "https://www.google.com/");
         if (!html) continue;
-        const red = html.match(/window\.location\.(?:replace|href)\s*[=(]\s*['"]([^'"]+)['"]/i);
-        if (red && /^https?:\/\//i.test(red[1])) {
-          page = red[1];
-          html = await this.swGet(page, "https://" + host + "/");
-          if (!html) continue;
-        }
         if (/Page is loading|Just a moment|Redirecting/i.test(html) && html.length < 3000) continue;
         const cands = this.swCandidates(html, "https://" + host, page);
         if (cands.length) {

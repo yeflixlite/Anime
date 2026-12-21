@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-21T05:15:11.028Z",
+  "updatedAt": "2026-12-21T22:38:10.514Z",
   "items": [
     {
       "id": "tmdb-movie-1137888",
@@ -166,16 +166,6 @@
                     "Referer": "https://my3cloud.com/",
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                   }
-                },
-                {
-                  "server": "voe",
-                  "embed": "https://voe.sx/e/vx4dqoaymkrz",
-                  "url": "https://usercontent-media-cdn-w6d20vvcqopd66gz4yfq.latencywriter-uplink.com/engine/hls2-c/01/19185/vp7ocykxui3i_,n,.urlset/master.m3u8?t=ZeJXDvX4dHvLF2x_9Fck_aF4l-Tf9KUD4DvFpFfPxMU&s=1797792822&e=14400&f=95988384&node=Iw7Gyg+0d5Worj3y8q0I0TVPmJ0Oql1+3LDbCXc+ZwQ=&i=201.216&sp=2500&asn=14754&q=n&rq=J3JWd3GtMtyvEBBCM8xz7Kcif9sCu0bK9a2qcaPt",
-                  "type": "hls",
-                  "headers": {
-                    "Referer": "https://allisonargueworker.com/",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                  }
                 }
               ]
             }
@@ -207,16 +197,6 @@
                     "Referer": "https://my3cloud.com/",
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                   }
-                },
-                {
-                  "server": "voe",
-                  "embed": "https://voe.sx/e/qgxiw4pfemej",
-                  "url": "https://usercontent-media-cdn-w6d2h2gp0ogjc0mfi0a5.latencywriter-uplink.com/engine/hls2-c/01/19185/jpefheqkrzom_,n,.urlset/master.m3u8?t=vhlh6YnSpWp86vpLUcTb6sVRHgeIWlBULy9VutB-SLw&s=1797792836&e=14400&f=95988386&node=N/G76mykTHOFx8msbPormB+ZjxjrSOGLNgZhimOxcEQ=&i=201.216&sp=2500&asn=14754&q=n&rq=sHqmsxU5K0MzAF6oX6ibjGflbNodu8RKLrnRjOQ3",
-                  "type": "hls",
-                  "headers": {
-                    "Referer": "https://allisonargueworker.com/",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                  }
                 }
               ]
             }
@@ -226,10 +206,8 @@
       "linkStatus": {
         "latino.doodstream": "available",
         "latino.streamwish": "unavailable",
-        "latino.voe": "available",
         "english.doodstream": "available",
-        "english.streamwish": "unavailable",
-        "english.voe": "available"
+        "english.streamwish": "unavailable"
       }
     },
     {
@@ -286,16 +264,6 @@
                     "Referer": "https://playnixes.com/",
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                   }
-                },
-                {
-                  "server": "voe",
-                  "embed": "https://voe.sx/e/enigx8b9czjp",
-                  "url": "https://usercontent-media-cdn-w6d2ybrlgbugcqvfwfxm.latencywriter-uplink.com/engine/hls2-c/01/19184/kz1hd8tfw7gb_,n,.urlset/master.m3u8?t=id3IWXIcEyHDtrei9LGeCpfYIhW_GkmObJ_XkVwDR-s&s=1797793102&e=14400&f=96045993&node=EBRVsG1NiQQvSm3GoMV8gax5u0N9Oo62Z7h+GEFuwGQ=&i=201.216&sp=2500&asn=14754&q=n&rq=xFwDXff4rz4GrmGCvbcl6O9yEDtxrNMlgZUrJmIz",
-                  "type": "hls",
-                  "headers": {
-                    "Referer": "https://allisonargueworker.com/",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                  }
                 }
               ]
             },
@@ -330,16 +298,6 @@
                   "type": "hls",
                   "headers": {
                     "Referer": "https://playnixes.com/",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                  }
-                },
-                {
-                  "server": "voe",
-                  "embed": "https://voe.sx/e/i2upaqawmbpc",
-                  "url": "https://usercontent-media-cdn-w6d2ftvc2s1bgoifftbi.latencywriter-uplink.com/engine/hls2-c/01/19184/axzqg7gignwf_,n,.urlset/master.m3u8?t=HGfBVVdxrL5CQAyfA6SH4sdpY7sHz-dBqDJzSBcoGHA&s=1797793129&e=14400&f=96046005&node=Iw7Gyg+0d5Worj3y8q0I0TVPmJ0Oql1+3LDbCXc+ZwQ=&i=201.216&sp=2500&asn=14754&q=n&rq=qLE3aaXN0KBYZZvupFzHXGwd37M3FqFsJp1u1ITF",
-                  "type": "hls",
-                  "headers": {
-                    "Referer": "https://allisonargueworker.com/",
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                   }
                 }
@@ -383,16 +341,6 @@
                     "Referer": "https://playnixes.com/",
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                   }
-                },
-                {
-                  "server": "voe",
-                  "embed": "https://voe.sx/e/31xy8zrszsc8",
-                  "url": "https://usercontent-media-cdn-w6d2dzlrqbh8qr5lcobm.latencywriter-uplink.com/engine/hls2-c/01/19184/zbbjzo2zyrzn_,n,.urlset/master.m3u8?t=gN9Ff2LKnqtC-t5IQ0rXhaUyn3Y_xLuZ1O6tGuzPkwM&s=1797793115&e=14400&f=96045994&node=nBzawaMffItOYBrmQHL1BUy0P7+6og5wBYO2nknczK0=&i=201.216&sp=2500&asn=14754&q=n&rq=t4KKe7JcoiSU4vnZw88IKtICkcajnUmNn3sm2zOj",
-                  "type": "hls",
-                  "headers": {
-                    "Referer": "https://allisonargueworker.com/",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                  }
                 }
               ]
             },
@@ -429,16 +377,6 @@
                     "Referer": "https://playnixes.com/",
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                   }
-                },
-                {
-                  "server": "voe",
-                  "embed": "https://voe.sx/e/ci3aaa3emle4",
-                  "url": "https://usercontent-media-cdn-w6d2sbave59dwcfbycd1.latencywriter-uplink.com/engine/hls2-c/01/19184/wipvh9ufraov_,n,.urlset/master.m3u8?t=PKghBz25a1TnvfxGxSXDUHVXPiDm815dzLwdjCEKP9U&s=1797793142&e=14400&f=96046006&node=kvAhYqQC+DyhGjhMriB6w9e8HBcMzt+3l5WK44QmOuc=&i=201.216&sp=2500&asn=14754&q=n&rq=PD5prSLXGF7m0bHKLIOwwN3lIzAZHhVbTUJ3e7Rv",
-                  "type": "hls",
-                  "headers": {
-                    "Referer": "https://allisonargueworker.com/",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                  }
                 }
               ]
             }
@@ -448,10 +386,8 @@
       "linkStatus": {
         "latino.doodstream": "available",
         "latino.streamwish": "available",
-        "latino.voe": "available",
         "english.doodstream": "available",
-        "english.streamwish": "available",
-        "english.voe": "available"
+        "english.streamwish": "available"
       }
     },
     {
