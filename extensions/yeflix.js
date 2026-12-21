@@ -82,6 +82,18 @@ function serverOf(url) {
   return "";
 }
 
+// Prioridad de servidores (menor = mas prioritario / mas rapido de servir).
+// Filemoon primero (CineCalidad), luego StreamWish (Gnula), luego DoodStream
+// (MP4 directo) y por ultimo Voe. Coincide con lo que funciona en el proxy.
+function rankServer(server) {
+  const s = String(server || "").toLowerCase();
+  if (s === "filemoon") return 0;
+  if (s === "streamwish") return 1;
+  if (s === "doodstream") return 2;
+  if (s === "voe") return 3;
+  return 9;
+}
+
 export default class extends Extension {
   constructor() {
     super();
@@ -300,7 +312,7 @@ export default class extends Extension {
     const add = (o) => {
       if (!o) return;
       const embed = o.embed || "";
-      const server = o.server || serverOf(embed);
+      const server = o.server || serverOf(embed || o.url || "");
       const key = (server || "") + "|" + (embed || o.url || "");
       if (seen[key]) return;
       seen[key] = true;
@@ -310,16 +322,39 @@ export default class extends Extension {
     if (Array.isArray(entry.servers)) {
       for (const s of entry.servers) add(s);
     }
+    // Ordenar por prioridad de servidor (Filemoon -> StreamWish -> DoodStream -> Voe)
+    opts.sort((a, b) => rankServer(a.server) - rankServer(b.server));
+
+    // Resolver en orden de prioridad con timeout corto, verificando que el
+    // stream responda de verdad. Se devuelve el primero valido (el "mas rapido").
     let result = null;
     for (const opt of opts) {
-      result = await this.resolveOne({ server: opt.server, embed: opt.embed }, false);
-      if (result) break;
+      try {
+        const r = await this.limit(
+          this.resolveOne({ server: opt.server, embed: opt.embed }, false),
+          9000,
+          null
+        );
+        if (r && r.url && !String(r.url).startsWith("error://") && (await this.probe(r))) {
+          result = r;
+          break;
+        }
+      } catch (_) {}
     }
     if (!result) {
       for (const opt of opts) {
         if (!opt.url) continue;
-        result = await this.resolveOne({ server: opt.server, url: opt.url, type: opt.type, headers: opt.headers }, true);
-        if (result) break;
+        try {
+          const r = await this.limit(
+            this.resolveOne({ server: opt.server, url: opt.url, type: opt.type, headers: opt.headers }, true),
+            9000,
+            null
+          );
+          if (r && r.url && !String(r.url).startsWith("error://") && (await this.probe(r))) {
+            result = r;
+            break;
+          }
+        } catch (_) {}
       }
     }
     if (!result) return null;
@@ -608,7 +643,12 @@ export default class extends Extension {
         }
         if (/Page is loading|Just a moment|Redirecting/i.test(html) && html.length < 3000) continue;
         const cands = this.swCandidates(html, "https://" + host, page);
-        if (cands.length) return cands[0];
+        if (cands.length) {
+          for (const c of cands) {
+            if (await this.probe(c)) return c;
+          }
+          return cands[0];
+        }
       }
       return null;
     } catch (_) {
@@ -966,6 +1006,45 @@ export default class extends Extension {
   }
 
   // ---- utilidades ----
+  // Timeout de una promesa (como en Pelis Premium).
+  limit(p, ms, fallback) {
+    const done = Promise.resolve(p).catch(() => fallback);
+    if (typeof setTimeout !== "function") return done;
+    return Promise.race([
+      done,
+      new Promise((res) => setTimeout(() => res(fallback), ms)),
+    ]);
+  }
+
+  // Verifica que el stream resuelto responda de verdad (HLS master valido).
+  async probe(result) {
+    try {
+      if (!result || !result.url) return false;
+      if (result.type !== "hls") return true;
+      if (!/\.m3u8/i.test(result.url)) return true;
+      const headers = result.headers || {};
+      const req = this.request("", {
+        headers: Object.assign({ "Miru-Url": result.url }, headers),
+      }).catch(() => "");
+      let body = "";
+      try {
+        body =
+          typeof setTimeout === "function"
+            ? await Promise.race([
+                req,
+                new Promise((res) => setTimeout(() => res(""), 6000)),
+              ])
+            : await req;
+      } catch (_) {
+        return false;
+      }
+      if (typeof body !== "string") return false;
+      return body.indexOf("#EXTM3U") !== -1;
+    } catch (_) {
+      return false;
+    }
+  }
+
   async jsonGet(url, headers) {
     const res = await this.request("", {
       headers: Object.assign({ "Miru-Url": url }, headers),
