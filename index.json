@@ -58,15 +58,17 @@
     {
         "author": "YeaniFlix",
         "description": "Catálogo propio de películas y series (TMDB) publicado desde el panel local",
-        "icon": "https://github.com/yeflixlite.png",
+        "icon": "https://raw.githubusercontent.com/yeflixlite/Anime/main/icons/yeflix.png",
         "lang": "es",
         "license": "MIT",
-        "name": "Mi Contenido",
+        "name": "Yeflix",
         "nsfw": "false",
-        "package": "micontenido",
+        "package": "yeflix",
         "type": "bangumi",
-        "url": "https://raw.githubusercontent.com/yeflixlite/Anime/main/extensions/micontenido.js",
-        "version": "v0.1.0",
-        "webSite": "https://raw.githubusercontent.com/yeflixlite/Anime/main"
+        "url": "https://raw.githubusercontent.com/yeflixlite/Anime/main/extensions/yeflix.js",
+        "version": "v0.2.1",
+        "webSite": "https://raw.githubusercontent.com/yeflixlite/Anime/main",
+        "sha256": "ac8aafd18897c25b19d54f2651d0eb59680c2c4f9caa921d84bddc864dbee2ed",
+        "size": 35769
     }
 ]
