@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         Yeflix
-// @version      v0.3.3
+// @version      v0.3.4
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
@@ -55,6 +55,24 @@ const STREAMWISH_MIRRORS = [
   "hglamioz.com",
   "medixiru.com",
   "niramirus.com",
+];
+
+// StreamWish tambien tiene un reproductor nuevo (vsembed.com) para IDs cortos
+// (~5 caracteres). Los enlaces viejos https://streamwish.to/e/<id5> que dejo
+// el scraping no existen en los mirrors clasicos (dan 404): su ID pertenece a
+// vsembed y se resuelve ahi. El HLS vive en un CDN cuyo host rota; cualquier
+// host del pool sirve la misma ruta /<a>/play/<b>/master.txt que se deduce del
+// poster de /api/stream o del redirect de /api/download/get.
+const VSEMBED_ORIGIN = "https://vsembed.com";
+const VSEMBED_HOSTS = [
+  "s71.primefieldventures.site",
+  "s71.westpeakanalytics.store",
+  "s1.velvetbloomart.shop",
+  "s1.pinefieldventures.store",
+  "s1.vibechilllounge.cyou",
+  "s2.clearcrestinnovation.site",
+  "s1.radiantwaveholdings.site",
+  "s1.trendwavemetro.cyou",
 ];
 
 const VOE_OPTION_RE =
@@ -136,7 +154,7 @@ function serverOf(url) {
   const s = String(url || "").toLowerCase();
   if (/bysedikamoum|byse|filemoon|filemooon|moonplayer/.test(s)) return "filemoon";
   if (/doodstream|my3cloud|ds2play|playmogo|dood\.(wf|to|so|pm|cx|la|sh|watch|li|yt)/.test(s)) return "doodstream";
-  if (/streamwish|playnixes|hglamioz|medixiru|hglink|streamhg|awish|listeamed|streamhide|hanerix|audinifer|vibuxer|hgplaycdn|niramirus|dhcplay|hgcloud/.test(s)) return "streamwish";
+  if (/streamwish|vsembed|playnixes|hglamioz|medixiru|hglink|streamhg|awish|listeamed|streamhide|hanerix|audinifer|vibuxer|hgplaycdn|niramirus|dhcplay|hgcloud/.test(s)) return "streamwish";
   if (/voe\.sx|v-?o-?e\.|derricknationtop|johnfullwonder|charlestoughrace|timmaybealready|richardquestionbuilding|nicolehappyoutside|rebeccapracticeloss/.test(s)) return "voe";
   if (/vidhide|earnvids|morencius|callistanise|minochinos|vsharea/.test(s)) return "vidhide";
   if (/mixdrop|mxdrop/.test(s)) return "mixdrop";
@@ -165,7 +183,7 @@ function serverFromLabel(label) {
   if (!s) return "";
   if (/filemoon|byse|moonplayer/.test(s)) return "filemoon";
   if (/dood/.test(s)) return "doodstream";
-  if (/stream\s*wish|streamwish|listeamed/.test(s)) return "streamwish";
+  if (/stream\s*wish|streamwish|listeamed|vsembed/.test(s)) return "streamwish";
   if (/\bvoe\b|voe\./.test(s)) return "voe";
   if (/vidhide|earnvids/.test(s)) return "vidhide";
   if (/mixdrop/.test(s)) return "mixdrop";
@@ -1012,12 +1030,21 @@ export default class extends Extension {
   // ---- StreamWish (hosts activos con reproductor clasico) ----
   // El embed puede venir de streamwish.to, hglink.to, audinifer o cualquier
   // host de StreamWish: se extrae el ID y se prueba con los hosts activos.
+  // Si el ID es corto (reproductor vsembed: los enlaces viejos
+  // streamwish.to/e/<id5> que dejaba el scraping de Gnula) o el embed apunta
+  // a vsembed.com, se resuelve con vsembed() en lugar de los mirrors.
   async streamwish(embed) {
     try {
       const src = this.fix(embed);
       const clean = src.split("#")[0];
       const id = (clean.split("?")[0].split("/").filter(Boolean).pop() || "").replace(/\.html?$/i, "");
       if (!id) return null;
+      const host = ((src.match(/^https?:\/\/([^\/?#]+)/i) || [])[1] || "").toLowerCase();
+      const vsHost = /(^|\.)vsembed\./.test(host);
+      const shortId = /^[A-Za-z0-9]{3,8}$/.test(id);
+      // IDs cortos (vsembed) o embeds de vsembed.com: no probar los mirrors
+      // clasicos, ahi dan 404.
+      if (vsHost || shortId) return await this.vsembed(id);
       const search = (clean.match(/\?[^#]*/) || [""])[0];
       const hosts = [];
       const add = (h) => {
@@ -1036,6 +1063,120 @@ export default class extends Extension {
             if (await this.probe(c)) return c;
           }
           return cands[0];
+        }
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // ---- vsembed (reproductor nuevo de StreamWish para IDs cortos) ----
+  // El player real pide /api/stream/tracking y recibe la URL del HLS en la
+  // cabecera x-tracking (cifrada), pero el runtime de la app solo devuelve el
+  // cuerpo de las respuestas. La misma ruta <a>/<b> del HLS se puede sacar
+  // de dos sitios que si vienen en el cuerpo:
+  //   - el poster: https://vsembed.com/img/<a>/<b>/poster.jpg
+  //   - el redirect de descarga: /api/download/get?s=<id>&t=<calidad> manda a
+  //     https://<cdn>/e/<ts>/<token>/<a>/dl/<b>/<calidad> (el 302 se lee con
+  //     followRedirects:false, que en la app acepta status < 400).
+  // El HLS es https://<cdn>/<a>/play/<b>/master.txt; cualquier host del pool
+  // del CDN sirve esa misma ruta.
+  async vsembed(id) {
+    try {
+      const origin = VSEMBED_ORIGIN;
+      const enc = encodeURIComponent(id);
+      const page = origin + "/e/" + enc;
+      const apiHeaders = {
+        "Referer": page,
+        "Origin": origin,
+        "User-Agent": UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+      };
+      let a = "";
+      let b = "";
+      const info = await this.jsonGet(
+        origin + "/api/stream?s=" + enc + "&ld=1",
+        apiHeaders
+      );
+      const data = info && (info.data || info);
+      if (data && typeof data === "object") {
+        const poster = String(
+          data.poster || (data.slide && (data.slide.sprite || data.slide.url)) || ""
+        );
+        const m = poster.match(/\/img\/([A-Za-z0-9]+)\/([A-Za-z0-9]+)\//);
+        if (m) {
+          a = m[1];
+          b = m[2];
+        }
+      }
+      // Sin poster (algunos videos viejos): la ruta sale del redirect de la
+      // descarga, que apunta al mismo <a>/<b> del CDN.
+      if (!a || !b) {
+        const tiers = await this.jsonGet(
+          origin + "/api/download/tiers?s=" + enc,
+          apiHeaders
+        );
+        const td = tiers && (tiers.data || tiers);
+        const tier = td && Array.isArray(td.tiers) && td.tiers[0] && td.tiers[0].file;
+        if (tier) {
+          let loc = "";
+          try {
+            const body = await this.request("", {
+              headers: {
+                "Miru-Url":
+                  origin +
+                  "/api/download/get?s=" +
+                  enc +
+                  "&t=" +
+                  encodeURIComponent(String(tier)),
+                "Referer": origin + "/download/" + enc,
+                "Origin": origin,
+                "User-Agent": UA,
+                "Accept": "*/*",
+                "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+              },
+              followRedirects: false,
+            });
+            const href = String(body || "").match(/href="([^"]+)"/i);
+            loc = href ? href[1].replace(/&amp;/g, "&") : String(body || "");
+          } catch (_) {
+            loc = "";
+          }
+          const lm = loc.match(/\/([A-Za-z0-9]+)\/dl\/([A-Za-z0-9]+)\//);
+          if (lm) {
+            a = lm[1];
+            b = lm[2];
+          }
+        }
+      }
+      if (!a || !b) return null;
+      const referer = origin + "/";
+      for (const host of VSEMBED_HOSTS) {
+        const url = "https://" + host + "/" + a + "/play/" + b + "/master.txt";
+        let body = "";
+        try {
+          body = await this.request("", {
+            headers: {
+              "Miru-Url": url,
+              "Referer": referer,
+              "Origin": origin,
+              "User-Agent": UA,
+              "Accept": "*/*",
+              "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+            },
+          });
+        } catch (_) {
+          body = "";
+        }
+        if (typeof body === "string" && body.indexOf("#EXTM3U") !== -1) {
+          return {
+            type: "hls",
+            url: url,
+            headers: { "Referer": referer, "User-Agent": UA },
+            subtitles: [],
+          };
         }
       }
       return null;
