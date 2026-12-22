@@ -66,10 +66,10 @@
         "package": "yeflix",
         "type": "bangumi",
         "url": "https://raw.githubusercontent.com/yeflixlite/Anime/main/extensions/yeflix.js",
-        "version": "v0.3.3",
+        "version": "v0.3.4",
         "webSite": "https://raw.githubusercontent.com/yeflixlite/Anime/main",
-        "sha256": "dd3c9e1f2235f22ffeaf8aea6333ffcad12e12c0bfb70fa79813684daa915528",
-        "size": 61483,
+        "sha256": "4b7fec48a7a4c9d96329912c7b27cda5e37df90361829c33f6aefcf6e4187895",
+        "size": 66848,
         "versionCode": 303
     }
 ]
