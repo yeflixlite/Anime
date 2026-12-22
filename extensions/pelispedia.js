@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         Pelis Premium
-// @version      v0.2.2
+// @version      v0.2.3
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
@@ -18,8 +18,9 @@
 // con AES-256-CBC y una prueba de trabajo SHA-256 (POW_CHALLENGE,
 // POW_DIFFICULTY, POW_SALT); aqui se resuelve en el runtime sin proxy.
 //
-// Servidores soportados: StreamWish, Filemoon/BYSE, VidHide y Voe (Voe suele
-// quedar detras de Cloudflare; se conserva como ultimo recurso).
+// Servidores soportados: VidHide/VidHigh (formato clasico con packer y el
+// nuevo reproductor VidHigh), Filemoon/BYSE y Voe. StreamWish se conserva solo
+// como ultimo recurso porque sus mirrors dejaron de servir.
 
 const SITE = "https://pelispedia.mov";
 
@@ -345,6 +346,7 @@ export default class extends Extension {
     const n = String(name || "").toLowerCase();
     if (n === "streamwish" || n === "sw") return { key: "streamwish", name: "StreamWish" };
     if (n === "vidhide" || n === "vh") return { key: "vidhide", name: "VidHide" };
+    if (n === "vidhigh") return { key: "vidhigh", name: "VidHigh" };
     if (n === "voe") return { key: "voe", name: "Voe" };
     if (n === "filemoon" || n === "byse") return { key: "filemoon", name: "Filemoon" };
     if (n === "doodstream" || n === "dood") return { key: "doodstream", name: "DoodStream" };
@@ -511,7 +513,7 @@ export default class extends Extension {
       try {
         const r = await this.limit(
           this.resolveEmbed(s.url, referer),
-          4500,
+          12000,
           null
         );
         if (r && r.url && !String(r.url).startsWith("error://")) {
@@ -548,6 +550,7 @@ export default class extends Extension {
     if (/streamwish|hglink|streamhg|playnixes|hglamioz|medixiru|awish|hgcloud|sfastwish|wishfast|streamhide|desiupload/i.test(s)) {
       return { key: "streamwish", name: "StreamWish" };
     }
+    if (/vidhigh/i.test(s)) return { key: "vidhigh", name: "VidHigh" };
     if (/vidhide|earnvids|morencius|callistanise|minochinos|vsharea|vhide|vid-hide|vidhideplus/i.test(s)) {
       return { key: "vidhide", name: "VidHide" };
     }
@@ -631,9 +634,10 @@ export default class extends Extension {
 
   rankHost(u) {
     const h = (String(u || "").match(/^https?:\/\/([^\/]+)/i) || ["", ""])[1].toLowerCase();
-    // 0 = VidHide (PREDETERMINADO / PRIMERA OPCIÓN)
+    // 0 = VidHide / VidHigh (PREDETERMINADO / PRIMERA OPCIÓN)
     if (
       h.indexOf("vidhide") !== -1 ||
+      h.indexOf("vidhigh") !== -1 ||
       h.indexOf("earnvids") !== -1 ||
       h.indexOf("callistanise") !== -1 ||
       h.indexOf("morencius") !== -1 ||
@@ -645,7 +649,11 @@ export default class extends Extension {
       h.indexOf("vidhidepre") !== -1
     )
       return 0;
-    // 1 = StreamWish (RESPALDO AUTOMÁTICO)
+    // 1 = Filemoon / Byse
+    if (h.indexOf("byse") !== -1 || h.indexOf("filemoon") !== -1) return 1;
+    // 2 = VOE
+    if (h.indexOf("voe") !== -1 || VOE_RE.test(h)) return 2;
+    // 3 = StreamWish (legacy; sus mirrors ya no sirven, queda al final)
     if (
       h.indexOf("streamwish") !== -1 ||
       h.indexOf("hglink") !== -1 ||
@@ -657,11 +665,7 @@ export default class extends Extension {
       h.indexOf("awish") !== -1 ||
       h.indexOf("streamhide") !== -1
     )
-      return 1;
-    // 2 = Filemoon / Byse
-    if (h.indexOf("byse") !== -1 || h.indexOf("filemoon") !== -1) return 2;
-    // 3 = VOE
-    if (h.indexOf("voe") !== -1 || VOE_RE.test(h)) return 3;
+      return 3;
     return 9;
   }
 
@@ -676,24 +680,28 @@ export default class extends Extension {
       return { type: "mp4", url: src, headers: { Referer: referer, "User-Agent": UA } };
     }
 
-    // 1. VidHide prioritario
-    if (/vidhide|earnvids|morencius|callistanise|minochinos|vsharea|vhide|vid-hide|vidhideplus|vidhidefast/i.test(src)) {
+    // 1. VidHide/VidHigh prioritario
+    if (/vidhigh/i.test(src)) {
+      const r = await this.vidhigh(src);
+      if (r) return r;
+    }
+    if (/vidhide|earnvids|morencius|callistanise|minochinos|vsharea|vhide|vid-hide|vidhideplus/i.test(src)) {
       const r = await this.vidhide(src);
       if (r) return r;
     }
-    // 2. StreamWish como respaldo
-    if (/streamwish|hglink|streamhg|playnixes|hglamioz|medixiru|awish|wish/i.test(src)) {
-      const r = await this.streamwish(src);
-      if (r) return r;
-    }
-    // 3. Filemoon / Byse
+    // 2. Filemoon / Byse
     if (BYSE_RE.test(src)) {
       const r = await this.byse(src);
       if (r) return r;
     }
-    // 4. VOE
+    // 3. VOE
     if (VOE_RE.test(src)) {
       const r = await this.voe(src);
+      if (r) return r;
+    }
+    // 4. StreamWish (legacy, ultimo recurso)
+    if (/streamwish|hglink|streamhg|playnixes|hglamioz|medixiru|awish|wish/i.test(src)) {
+      const r = await this.streamwish(src);
       if (r) return r;
     }
     if (/vimeus|vimeos/i.test(src)) {
@@ -1050,7 +1058,7 @@ export default class extends Extension {
     });
   }
 
-  // ---- VidHide: priorizado como #1, paralelo ultra-rápido, /embed/ directo + cache ----
+  // ---- VidHide: formato clasico (packer) + nuevo reproductor VidHigh ----
   async vidhide(embed) {
     const src = this.fix(embed);
     const clean = src.split("#")[0];
@@ -1089,12 +1097,24 @@ export default class extends Extension {
     if (own) addHost(own);
     addHost("callistanise.com");
     addHost("morencius.com");
-    addHost("vidhidefast.com");
 
+    this._vhNew = false;
     const found = await this.swFirst(
       hosts.map((h) => this.vidhideHost(h, id, search))
     );
-    if (!found) {
+    if (!found || (found && found.__vidhigh)) {
+      // El embed ya no trae el packer: redirige al reproductor VidHigh.
+      if (this._vhNew) {
+        const fresh = await this.vidhigh(embed);
+        if (fresh) {
+          this._vh[id] = {
+            url: fresh.url,
+            headers: Object.assign({}, fresh.headers || {}),
+            exp: now + 600000,
+          };
+          return fresh;
+        }
+      }
       if (!this._lastResolveError) {
         this._lastResolveError = "VidHide no devolvió un stream reproducible.";
       }
@@ -1115,15 +1135,342 @@ export default class extends Extension {
       let page = "https://" + h + "/embed/" + id + search;
       let html = await this.vidhideGet(page, "https://google.com/");
       let stream = html ? this.streamFromPage(html, "https://" + h) : null;
-      if (!stream && !this._lastResolveError) {
+      if (!stream && html && this.isVidhighShell(html)) {
+        this._vhNew = true;
+        return { __vidhigh: true };
+      }
+      if (!stream && !this._lastResolveError && !this._vhNew) {
         page = "https://" + h + "/v/" + id + search;
         html = await this.vidhideGet(page, "https://" + h + "/");
+        if (html && this.isVidhighShell(html)) {
+          this._vhNew = true;
+          return { __vidhigh: true };
+        }
         if (html) stream = this.streamFromPage(html, "https://" + h);
       }
       return stream;
     } catch (_) {
       return null;
     }
+  }
+
+  isVidhighShell(html) {
+    const s = String(html || "");
+    return (
+      s.indexOf("__PRV_AH") !== -1 ||
+      /vidhigh-(?:player|embed|stream)\./i.test(s) ||
+      (/<title>\s*Loading\s*<\/title>/i.test(s) && /\/assets\//i.test(s))
+    );
+  }
+
+  // ---- VidHigh (reproductor nuevo de VidHide) -----------------------------
+  // El embed antiguo responde 302 con cuerpo vacio hacia
+  // https://vidhigh-{player,embed,stream}.com/<slug>. El runtime solo entrega
+  // el cuerpo de las respuestas, asi que el slug se resuelve con APIs publicas
+  // de inspeccion HTTP (domainee y respaldos) y la cabecera cifrada
+  // x-tracking de /api/stream/tracking se obtiene por esas mismas APIs.
+  // x-tracking se descifra con AES-128-CBC (clave/IV derivados del dia UTC y
+  // del hostname) y contiene { stream: { hls, tiktok, tiktok_alt, ... } }.
+  async vidhigh(embed) {
+    try {
+      if (typeof CryptoJS === "undefined") return null;
+      const src = this.fix(embed);
+      if (!src) return null;
+
+      let host = "";
+      let slug = this.vhSlug(src);
+      if (slug && /vidhigh/i.test(this.vhHost(src))) {
+        host = this.vhHost(src);
+      } else {
+        const finalUrl = await this.vhResolveRedirect(src);
+        if (!finalUrl) {
+          if (!this._lastResolveError) {
+            this._lastResolveError = "No se pudo seguir el redireccionamiento de VidHide.";
+          }
+          return null;
+        }
+        host = this.vhHost(finalUrl);
+        slug = this.vhSlug(finalUrl);
+        if (!host || !slug || this.vhNorm(finalUrl) === this.vhNorm(src)) {
+          if (!this._lastResolveError) {
+            this._lastResolveError = "El enlace de VidHide no apunta a VidHigh.";
+          }
+          return null;
+        }
+      }
+
+      this._vh2 = this._vh2 || {};
+      const now = Date.now();
+      const cached = this._vh2[slug];
+      if (cached && cached.exp > now) {
+        return {
+          type: "hls",
+          url: cached.url,
+          headers: Object.assign({}, cached.headers),
+          verified: true,
+        };
+      }
+
+      // El slug sirve en los tres mirrors; se prueba primero el que resolvio
+      // el redirect y luego los otros por si alguno falla.
+      const hosts = [host];
+      for (const h of ["vidhigh-player.com", "vidhigh-embed.com", "vidhigh-stream.com"]) {
+        if (hosts.indexOf(h) === -1) hosts.push(h);
+      }
+
+      let stream = null;
+      let usedHost = "";
+      for (const h of hosts) {
+        const c = this.vhEncrypt(slug, h);
+        const trackUrl =
+          "https://" + h + "/api/stream/tracking?c=" + c + "&transport=body";
+        const xt = await this.vhTracking(trackUrl);
+        if (!xt) continue;
+        try {
+          const plain = this.vhDecrypt(xt, h);
+          const j = JSON.parse(plain);
+          if (j && j.stream) {
+            stream = j.stream;
+            usedHost = h;
+            break;
+          }
+        } catch (_) {}
+      }
+
+      if (!stream) {
+        if (!this._lastResolveError) {
+          this._lastResolveError =
+            "VidHigh no devolvió el stream (enlace vencido o bloqueado).";
+        }
+        return null;
+      }
+
+      const pick = (v) =>
+        typeof v === "string" && /^https?:\/\//i.test(v) ? this.fix(v) : "";
+      const hls = pick(stream.hls);
+      const tt = pick(stream.tiktok);
+      const alt = pick(stream.tiktok_alt);
+      const primary = hls || tt || alt;
+      if (!primary) {
+        this._lastResolveError = "VidHigh no devolvió una URL HLS.";
+        return null;
+      }
+
+      const headers = {
+        "Referer": "https://" + usedHost + "/",
+        "User-Agent": UA,
+      };
+      const alts = [];
+      for (const u of [hls, tt, alt]) {
+        if (u && u !== primary && alts.indexOf(u) === -1) alts.push(u);
+      }
+      if (alts.length) headers["X-Netu-Alts"] = JSON.stringify(alts);
+
+      this._vh2[slug] = {
+        url: primary,
+        headers: Object.assign({}, headers),
+        exp: now + 600000,
+      };
+      return { type: "hls", url: primary, headers: headers, verified: true };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  vhHost(u) {
+    const m = String(u || "").match(/^https?:\/\/([^\/?#]+)/i);
+    return m ? m[1].toLowerCase().replace(/:\d+$/, "") : "";
+  }
+
+  vhSlug(u) {
+    const path = String(u || "")
+      .split("#")[0]
+      .split("?")[0]
+      .replace(/\/+$/, "");
+    const m = path.match(/\/([^\/]+)$/);
+    let s = m ? m[1] : "";
+    try {
+      s = decodeURIComponent(s);
+    } catch (_) {}
+    return /^[A-Za-z0-9_-]{4,32}$/.test(s) ? s : "";
+  }
+
+  vhNorm(u) {
+    return String(u || "")
+      .trim()
+      .replace(/\/+$/, "")
+      .toLowerCase();
+  }
+
+  vhHeader(headers, name) {
+    const want = String(name || "").toLowerCase();
+    const h = headers || {};
+    for (const k of Object.keys(h)) {
+      if (String(k).toLowerCase() === want) return String(h[k] || "");
+    }
+    return "";
+  }
+
+  async vhDomainee(url) {
+    try {
+      const api =
+        "https://api.domainee.dev/v1/tools/http-header-checker?url=" +
+        encodeURIComponent(url);
+      const j = await this.jsonGet(api, {
+        "Accept": "application/json",
+        "User-Agent": UA,
+      });
+      if (!j || !j.ok || !j.data) return null;
+      const headers = {};
+      for (const h of j.data.headers || []) {
+        if (h && h.name) headers[String(h.name).toLowerCase()] = h.value;
+      }
+      return {
+        finalUrl: this.fix(j.data.finalUrl || url),
+        status: Number(j.data.status) || 0,
+        headers: headers,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async vhOpenvibe(url) {
+    try {
+      const j = await this.jsonPost(
+        "https://openvibe.tools/api/v1/tools/headers/run",
+        {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "User-Agent": UA,
+        },
+        JSON.stringify({ input: { target: url } })
+      );
+      const d = j && j.result && j.result.data;
+      if (!d) return null;
+      const headers = {};
+      const raw = d.headers || {};
+      for (const k of Object.keys(raw)) {
+        headers[String(k).toLowerCase()] = raw[k];
+      }
+      return {
+        finalUrl: this.fix(d.finalUrl || d.url || url),
+        status: Number(d.status) || 0,
+        headers: headers,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async vhTracking(url) {
+    try {
+      const d = await this.vhDomainee(url);
+      let xt = this.vhHeader(d && d.headers, "x-tracking");
+      if (xt) return xt;
+      const o = await this.vhOpenvibe(url);
+      xt = this.vhHeader(o && o.headers, "x-tracking");
+      return xt || "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  async vhResolveRedirect(url) {
+    try {
+      const d = await this.vhDomainee(url);
+      if (d && d.finalUrl) {
+        const same = this.vhNorm(d.finalUrl) === this.vhNorm(url);
+        if (!same || (d.status >= 200 && d.status < 400)) return d.finalUrl;
+      }
+      // Respaldos por si domainee agota su cupo o falla.
+      try {
+        const j = await this.jsonGet(
+          "https://api.microlink.io/?url=" + encodeURIComponent(url),
+          { "Accept": "application/json", "User-Agent": UA }
+        );
+        const u = j && j.status === "success" && j.data && j.data.url;
+        if (u) return this.fix(u);
+      } catch (_) {}
+      try {
+        const txt = await this.request("", {
+          headers: {
+            "Miru-Url": "https://r.jina.ai/" + url,
+            "User-Agent": UA,
+            "Accept": "text/plain, */*",
+          },
+        });
+        const m =
+          typeof txt === "string" ? txt.match(/^Final URL:\s*(\S+)/im) : null;
+        if (m) return this.fix(m[1]);
+      } catch (_) {}
+      try {
+        const txt = await this.request("", {
+          headers: {
+            "Miru-Url":
+              "https://api.hackertarget.com/httpheaders/?q=" +
+              encodeURIComponent(url),
+            "User-Agent": UA,
+            "Accept": "text/plain, */*",
+          },
+        });
+        const m = typeof txt === "string" ? txt.match(/^Location:\s*(\S+)/im) : null;
+        if (m) return this.fix(m[1]);
+      } catch (_) {}
+    } catch (_) {}
+    return "";
+  }
+
+  vhKeyHex() {
+    const cps = [
+      0x1d54a, 0x1d53c, 0x1d56e, 0x1d681, 0x1d53c, 0x1d683,
+      0x1d4da, 0x1d4d4, 0x1d4e8, 0x1d7d9, 0x1d7da, 0x1d7db,
+    ];
+    let s = "";
+    for (const cp of cps) s += cp.toString(16);
+    s = (s + Math.floor(Date.now() / 86400000).toString(16)).slice(0, 32);
+    while (s.length < 32) s += "0";
+    return s;
+  }
+
+  vhIvHex(host) {
+    const cps = [0x1f510, 0x1f5dd, 0x1f511, 0x1f6aa, 0x1f6e1, 0x26a1];
+    let s = "";
+    for (const cp of cps) s += cp.toString(16);
+    const h = String(host || "").toLowerCase();
+    for (let i = 0; i < h.length; i++) {
+      const hx = h.charCodeAt(i).toString(16);
+      s += hx.length < 2 ? "0" + hx : hx;
+    }
+    if (s.length > 32) return s.slice(0, 32);
+    while (s.length < 32) s += "0";
+    return s;
+  }
+
+  vhEncrypt(text, host) {
+    const key = CryptoJS.enc.Hex.parse(this.vhKeyHex());
+    const iv = CryptoJS.enc.Hex.parse(this.vhIvHex(host));
+    const enc = CryptoJS.AES.encrypt(CryptoJS.enc.Utf8.parse(String(text)), key, {
+      iv: iv,
+      mode: CryptoJS.mode.CBC,
+      padding: CryptoJS.pad.Pkcs7,
+    });
+    return CryptoJS.enc.Hex.stringify(enc.ciphertext);
+  }
+
+  vhDecrypt(hex, host) {
+    const key = CryptoJS.enc.Hex.parse(this.vhKeyHex());
+    const iv = CryptoJS.enc.Hex.parse(this.vhIvHex(host));
+    const dec = CryptoJS.AES.decrypt(
+      { ciphertext: CryptoJS.enc.Hex.parse(String(hex || "").trim()) },
+      key,
+      {
+        iv: iv,
+        mode: CryptoJS.mode.CBC,
+        padding: CryptoJS.pad.Pkcs7,
+      }
+    );
+    return dec.toString(CryptoJS.enc.Utf8);
   }
 
   async vidhideGet(url, referer) {
