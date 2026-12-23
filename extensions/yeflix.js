@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         Yeflix
-// @version      v0.3.6
+// @version      v0.3.4
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
@@ -27,12 +27,9 @@ const RAW_URL =
   "https://raw.githubusercontent.com/yeflixlite/Anime/main/catalogo.json";
 
 const TOKEN_PREFIX = "yeflix://";
-const CACHE_MS = 30 * 60 * 1000;
-const RESOLVE_CACHE_MS = 15 * 60 * 1000;
-// Margen para la atestacion Byse (ECDSA P-256 en JS), el captcha nativo y la
-// red; antes 8 s quedaba muy justo en QuickJS y conexiones lentas.
-const SERVER_TIMEOUT_MS = 12000;
-const PROBE_TIMEOUT_MS = 4000;
+const CACHE_MS = 60 * 1000;
+const RESOLVE_CACHE_MS = 5 * 60 * 1000;
+const SERVER_TIMEOUT_MS = 15000;
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -374,476 +371,10 @@ function buildLabels(servers) {
   return labels;
 }
 
-// ---- ECDSA P-256 sin BigInt (QuickJS no lo expone) ----
-// Byse exige firmar el nonce de /api/videos/access/challenge con una clave
-// P-256 y enviar la clave publica en JWK. Se usan 16 limbos de 16 bits y
-// reduccion propia para el primo P-256; la firma sale en formato compacto
-// r||s (64 bytes) codificado en base64url, igual que WebCrypto/noble.
-const P256_P = p256Hex(
-  "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
-);
-const P256_PM2 = p256Hex(
-  "ffffffff00000001000000000000000000000000fffffffffffffffffffffffd"
-);
-const P256_N = p256Hex(
-  "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
-);
-const P256_NHALF = p256ShiftRight1(P256_N);
-const P256_GX = p256Hex(
-  "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
-);
-const P256_GY = p256Hex(
-  "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
-);
-const P256_ZERO = p256Zeros(16);
-const P256_ONE = p256Hex(
-  "0000000000000000000000000000000000000000000000000000000000000001"
-);
-
-function p256Zeros(n) {
-  const out = new Array(n);
-  for (let i = 0; i < n; i++) out[i] = 0;
-  return out;
-}
-
-function p256Hex(hex) {
-  const out = p256Zeros(16);
-  let s = String(hex || "").replace(/^0x/i, "");
-  while (s.length < 64) s = "0" + s;
-  for (let i = 0; i < 16; i++) {
-    out[i] = parseInt(s.slice(60 - i * 4, 64 - i * 4), 16) | 0;
-  }
-  return out;
-}
-
-function p256Trim(a) {
-  while (a.length > 1 && a[a.length - 1] === 0) a.pop();
-  return a;
-}
-
-function p256Cmp(a, b) {
-  const n = Math.max(a.length, b.length);
-  for (let i = n - 1; i >= 0; i--) {
-    const x = a[i] || 0;
-    const y = b[i] || 0;
-    if (x !== y) return x < y ? -1 : 1;
-  }
-  return 0;
-}
-
-function p256IsZero(a) {
-  for (let i = 0; i < a.length; i++) if (a[i]) return false;
-  return true;
-}
-
-function p256Carry(a) {
-  for (let i = 0; i < a.length; i++) {
-    const v = a[i];
-    if (v >= 65536 || v < 0) {
-      const c = Math.floor(v / 65536);
-      a[i] = v - c * 65536;
-      if (i + 1 === a.length) a.push(0);
-      a[i + 1] += c;
-    }
-  }
-  return a;
-}
-
-function p256AddRaw(a, b) {
-  const n = Math.max(a.length, b.length);
-  const out = p256Zeros(n + 1);
-  let carry = 0;
-  for (let i = 0; i < n; i++) {
-    const s = (a[i] || 0) + (b[i] || 0) + carry;
-    if (s >= 65536) {
-      out[i] = s - 65536;
-      carry = 1;
-    } else {
-      out[i] = s;
-      carry = 0;
-    }
-  }
-  out[n] = carry;
-  return out;
-}
-
-function p256SubRaw(a, b) {
-  const n = Math.max(a.length, b.length);
-  const out = p256Zeros(n);
-  let borrow = 0;
-  for (let i = 0; i < n; i++) {
-    let d = (a[i] || 0) - (b[i] || 0) - borrow;
-    if (d < 0) {
-      d += 65536;
-      borrow = 1;
-    } else {
-      borrow = 0;
-    }
-    out[i] = d;
-  }
-  return out;
-}
-
-// Reduce modulo p usando p = 2^256 - 2^224 + 2^192 + 2^96 - 1:
-// 2^256 == 2^224 - 2^192 - 2^96 + 1 (mod p).
-function p256Fold(a) {
-  p256Carry(a);
-  p256Trim(a);
-  let guard = 0;
-  while (a.length > 16 && guard++ < 24) {
-    const high = a.slice(16);
-    const out = p256Zeros(16 + high.length + 14);
-    for (let i = 0; i < 16; i++) out[i] = a[i];
-    for (let i = 0; i < high.length; i++) {
-      const v = high[i];
-      if (!v) continue;
-      out[i] += v;
-      out[i + 6] -= v;
-      out[i + 12] -= v;
-      out[i + 14] += v;
-    }
-    out.push(0);
-    p256Carry(out);
-    p256Trim(out);
-    a = out;
-  }
-  while (a.length < 16) a.push(0);
-  if (a.length > 16) a = a.slice(0, 16);
-  guard = 0;
-  while (p256Cmp(a, P256_P) >= 0 && guard++ < 4) {
-    a = p256SubRaw(a, P256_P).slice(0, 16);
-  }
-  return a;
-}
-
-function p256Reduce(a) {
-  const r = p256Zeros(17);
-  for (let i = 0; i < a.length && i < 17; i++) r[i] = a[i];
-  p256Carry(r);
-  return p256Fold(r);
-}
-
-function p256Add(a, b) {
-  return p256Reduce(p256AddRaw(a, b));
-}
-
-function p256Sub(a, b) {
-  const s = p256AddRaw(a, P256_P);
-  return p256Reduce(p256SubRaw(s, b));
-}
-
-function p256Mul(a, b) {
-  const acc = p256Zeros(33);
-  for (let i = 0; i < 16; i++) {
-    const ai = a[i];
-    if (!ai) continue;
-    let carry = 0;
-    for (let j = 0; j < 16; j++) {
-      const t = acc[i + j] + ai * b[j] + carry;
-      const c = Math.floor(t / 65536);
-      acc[i + j] = t - c * 65536;
-      carry = c;
-    }
-    acc[i + 16] += carry;
-  }
-  return p256Fold(acc);
-}
-
-function p256Sqr(a) {
-  return p256Mul(a, a);
-}
-
-function p256Inv(a) {
-  let r = P256_ONE.slice();
-  for (let i = 255; i >= 0; i--) {
-    r = p256Sqr(r);
-    if ((P256_PM2[i >> 4] >> (i & 15)) & 1) r = p256Mul(r, a);
-  }
-  return r;
-}
-
-function p256FromBytes(arr) {
-  const out = p256Zeros(16);
-  for (let i = 0; i < 16; i++) {
-    out[i] = ((arr[30 - 2 * i] & 255) << 8) | (arr[31 - 2 * i] & 255);
-  }
-  return out;
-}
-
-function p256ToBytes(a) {
-  const out = p256Zeros(32);
-  for (let i = 0; i < 16; i++) {
-    out[30 - 2 * i] = (a[i] >> 8) & 255;
-    out[31 - 2 * i] = a[i] & 255;
-  }
-  return out;
-}
-
-function p256BytesHex(hex) {
-  const s = String(hex || "");
-  const out = p256Zeros(s.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16) & 255;
-  }
-  return out;
-}
-
-function p256B64uBytes(arr) {
-  const A =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  let out = "";
-  let i = 0;
-  while (i + 2 < arr.length) {
-    const n = (arr[i] << 16) | (arr[i + 1] << 8) | arr[i + 2];
-    out +=
-      A.charAt((n >> 18) & 63) +
-      A.charAt((n >> 12) & 63) +
-      A.charAt((n >> 6) & 63) +
-      A.charAt(n & 63);
-    i += 3;
-  }
-  const rem = arr.length - i;
-  if (rem === 1) {
-    const n = arr[i] << 16;
-    out += A.charAt((n >> 18) & 63) + A.charAt((n >> 12) & 63);
-  } else if (rem === 2) {
-    const n = (arr[i] << 16) | (arr[i + 1] << 8);
-    out +=
-      A.charAt((n >> 18) & 63) +
-      A.charAt((n >> 12) & 63) +
-      A.charAt((n >> 6) & 63);
-  }
-  return out;
-}
-
-function p256Double(P) {
-  if (!P || P.inf) {
-    return { inf: true, X: P256_ZERO, Y: P256_ZERO, Z: P256_ZERO };
-  }
-  const X = P.X;
-  const Y = P.Y;
-  const Z = P.Z;
-  const delta = p256Sqr(Z);
-  const gamma = p256Sqr(Y);
-  const beta = p256Mul(X, gamma);
-  const t = p256Mul(p256Sub(X, delta), p256Add(X, delta));
-  const t2 = p256Add(t, t);
-  const alpha = p256Add(t2, t);
-  const beta2 = p256Add(beta, beta);
-  const beta4 = p256Add(beta2, beta2);
-  const beta8 = p256Add(beta4, beta4);
-  const X3 = p256Sub(p256Sqr(alpha), beta8);
-  const yz = p256Add(Y, Z);
-  const Z3 = p256Sub(p256Sub(p256Sqr(yz), gamma), delta);
-  const gamma2 = p256Sqr(gamma);
-  const g2 = p256Add(gamma2, gamma2);
-  const g4 = p256Add(g2, g2);
-  const g8 = p256Add(g4, g4);
-  const Y3 = p256Sub(p256Mul(alpha, p256Sub(beta4, X3)), g8);
-  return { inf: false, X: X3, Y: Y3, Z: Z3 };
-}
-
-function p256AddMixed(P, x2, y2) {
-  if (!P || P.inf) {
-    return { inf: false, X: x2.slice(), Y: y2.slice(), Z: P256_ONE.slice() };
-  }
-  const X1 = P.X;
-  const Y1 = P.Y;
-  const Z1 = P.Z;
-  const Z1Z1 = p256Sqr(Z1);
-  const U2 = p256Mul(x2, Z1Z1);
-  const S2 = p256Mul(y2, p256Mul(Z1, Z1Z1));
-  const H = p256Sub(U2, X1);
-  const R = p256Sub(S2, Y1);
-  if (p256IsZero(H)) {
-    if (p256IsZero(R)) return p256Double(P);
-    return { inf: true, X: P256_ZERO, Y: P256_ZERO, Z: P256_ZERO };
-  }
-  const HH = p256Sqr(H);
-  const HH2 = p256Add(HH, HH);
-  const I = p256Add(HH2, HH2);
-  const J = p256Mul(H, I);
-  const R2 = p256Add(R, R);
-  const V = p256Mul(X1, I);
-  const X3 = p256Sub(p256Sub(p256Sqr(R2), J), p256Add(V, V));
-  const YJ = p256Mul(Y1, J);
-  const Y3 = p256Sub(p256Mul(R2, p256Sub(V, X3)), p256Add(YJ, YJ));
-  const ZH = p256Add(Z1, H);
-  const Z3 = p256Sub(p256Sub(p256Sqr(ZH), Z1Z1), HH);
-  return { inf: false, X: X3, Y: Y3, Z: Z3 };
-}
-
-function p256ScalarMult(k, Gx, Gy) {
-  let R = { inf: true, X: P256_ZERO, Y: P256_ZERO, Z: P256_ZERO };
-  for (let i = 255; i >= 0; i--) {
-    if (!R.inf) R = p256Double(R);
-    if ((k[i >> 4] >> (i & 15)) & 1) R = p256AddMixed(R, Gx, Gy);
-  }
-  return R;
-}
-
-function p256ToAffine(P) {
-  const zi = p256Inv(P.Z);
-  const zi2 = p256Sqr(zi);
-  const x = p256Mul(P.X, zi2);
-  const y = p256Mul(P.Y, p256Mul(zi2, zi));
-  return { x: x, y: y };
-}
-
-function p256ShiftRight1(a) {
-  const out = p256Zeros(a.length);
-  let carry = 0;
-  for (let i = a.length - 1; i >= 0; i--) {
-    const v = a[i] | 0;
-    out[i] = (v >> 1) | (carry << 15);
-    carry = v & 1;
-  }
-  return out;
-}
-
-function p256ScalarFromBytes(arr) {
-  let s = p256FromBytes(arr);
-  if (p256Cmp(s, P256_N) >= 0) s = p256SubRaw(s, P256_N).slice(0, 16);
-  return s;
-}
-
-function p256ScalarAdd(a, b) {
-  let s = p256AddRaw(a, b).slice(0, 17);
-  while (s.length < 17) s.push(0);
-  if (p256Cmp(s, P256_N) >= 0) s = p256SubRaw(s, P256_N).slice(0, 17);
-  while (s.length < 16) s.push(0);
-  return s.slice(0, 16);
-}
-
-function p256ScalarSub(a, b) {
-  let d;
-  if (p256Cmp(a, b) >= 0) {
-    d = p256SubRaw(a, b);
-  } else {
-    d = p256SubRaw(p256AddRaw(a, P256_N).slice(0, 17), b);
-  }
-  while (d.length < 16) d.push(0);
-  return d.slice(0, 16);
-}
-
-function p256ScalarMul(a, b) {
-  let r = p256Zeros(16);
-  for (let i = 255; i >= 0; i--) {
-    r = p256ScalarAdd(r, r);
-    if ((b[i >> 4] >> (i & 15)) & 1) r = p256ScalarAdd(r, a);
-  }
-  return r;
-}
-
-function p256ScalarInv(a) {
-  let u = a.slice(0, 16);
-  let v = P256_N.slice();
-  let x1 = p256Zeros(17);
-  let x2 = p256Zeros(17);
-  x1[0] = 1;
-  const isOne = (t) => {
-    for (let i = 1; i < 16; i++) if (t[i]) return false;
-    return t[0] === 1;
-  };
-  while (!isOne(u) && !isOne(v)) {
-    while ((u[0] & 1) === 0) {
-      u = p256ShiftRight1(u).slice(0, 16);
-      if (x1[0] & 1) x1 = p256ShiftRight1(p256AddRaw(x1, P256_N)).slice(0, 17);
-      else x1 = p256ShiftRight1(x1).slice(0, 17);
-    }
-    while ((v[0] & 1) === 0) {
-      v = p256ShiftRight1(v).slice(0, 16);
-      if (x2[0] & 1) x2 = p256ShiftRight1(p256AddRaw(x2, P256_N)).slice(0, 17);
-      else x2 = p256ShiftRight1(x2).slice(0, 17);
-    }
-    if (p256Cmp(u, v) >= 0) {
-      u = p256SubRaw(u, v).slice(0, 16);
-      x1 = p256ScalarSub(x1.slice(0, 16), x2.slice(0, 16));
-      x1.push(0);
-    } else {
-      v = p256SubRaw(v, u).slice(0, 16);
-      x2 = p256ScalarSub(x2.slice(0, 16), x1.slice(0, 16));
-      x2.push(0);
-    }
-  }
-  return (isOne(u) ? x1 : x2).slice(0, 16);
-}
-
-function p256RandomBytes(n) {
-  const out = p256Zeros(n);
-  try {
-    if (
-      typeof crypto !== "undefined" &&
-      crypto &&
-      typeof crypto.getRandomValues === "function"
-    ) {
-      const buf = new Uint8Array(n);
-      crypto.getRandomValues(buf);
-      for (let i = 0; i < n; i++) out[i] = buf[i] & 255;
-      return out;
-    }
-  } catch (_) {}
-  for (let i = 0; i < n; i++) out[i] = Math.floor(Math.random() * 256) & 255;
-  return out;
-}
-
-function p256RandomScalar() {
-  for (let tries = 0; tries < 32; tries++) {
-    const s = p256ScalarFromBytes(p256RandomBytes(32));
-    if (!p256IsZero(s)) return s;
-  }
-  const fallback = p256Zeros(16);
-  fallback[0] = 1;
-  return fallback;
-}
-
-function p256KeyPair() {
-  for (let tries = 0; tries < 32; tries++) {
-    const d = p256RandomScalar();
-    const Q = p256ScalarMult(d, P256_GX, P256_GY);
-    if (!Q || Q.inf) continue;
-    const aff = p256ToAffine(Q);
-    return {
-      d: d,
-      jwk: {
-        kty: "EC",
-        crv: "P-256",
-        x: p256B64uBytes(p256ToBytes(aff.x)),
-        y: p256B64uBytes(p256ToBytes(aff.y)),
-      },
-    };
-  }
-  return null;
-}
-
-function p256Sign(key, hashHex) {
-  const e = p256ScalarFromBytes(p256BytesHex(hashHex));
-  for (let tries = 0; tries < 32; tries++) {
-    const k = p256RandomScalar();
-    const R = p256ScalarMult(k, P256_GX, P256_GY);
-    if (!R || R.inf) continue;
-    const aff = p256ToAffine(R);
-    const r = p256ScalarFromBytes(p256ToBytes(aff.x));
-    if (p256IsZero(r)) continue;
-    const rd = p256ScalarMul(r, key.d);
-    const sum = p256ScalarAdd(e, rd);
-    const ki = p256ScalarInv(k);
-    let s = p256ScalarMul(ki, sum);
-    if (p256IsZero(s)) continue;
-    if (p256Cmp(s, P256_NHALF) > 0) {
-      s = p256SubRaw(P256_N, s).slice(0, 16);
-    }
-    const sig = p256ToBytes(r).concat(p256ToBytes(s));
-    return p256B64uBytes(sig);
-  }
-  return null;
-}
-
 export default class extends Extension {
   constructor() {
     super();
     this._items = null;
-    this._byId = {};
     this._loadedAt = 0;
     this._resolved = {};
   }
@@ -854,14 +385,9 @@ export default class extends Extension {
       return this._items;
     }
     try {
-      // Sin cache-busting en las cargas normales: el CDN de GitHub puede
-      // responder desde su cache y se evita bajar 10 MB cada vez. Solo una
-      // carga forzada agrega el parametro temporal.
       const sep = RAW_URL.indexOf("?") === -1 ? "?" : "&";
       const raw = await this.request("", {
-        headers: {
-          "Miru-Url": force ? RAW_URL + sep + "t=" + now : RAW_URL,
-        },
+        headers: { "Miru-Url": RAW_URL + sep + "t=" + now },
       });
       const data = typeof raw === "string" ? JSON.parse(raw) : raw;
       const list = Array.isArray(data)
@@ -871,10 +397,6 @@ export default class extends Extension {
         : [];
       this._items = list;
       this._loadedAt = now;
-      this._byId = {};
-      for (const item of list) {
-        if (item && item.id) this._byId[item.id] = item;
-      }
       return list;
     } catch (_) {
       if (this._items) return this._items;
@@ -930,7 +452,7 @@ export default class extends Extension {
   // opcion apunta a una entrada normalizada que incluye todos los servidores.
   async detail(id) {
     const list = await this.loadItems(false);
-    const item = this._byId[id] || list.find((x) => x.id === id);
+    const item = list.find((x) => x.id === id);
     if (!item) {
       return {
         title: "No encontrado",
@@ -963,7 +485,7 @@ export default class extends Extension {
     const parsed = parseToken(url);
     if (parsed) {
       const list = await this.loadItems(false);
-      const item = this._byId[parsed.id] || list.find((x) => x.id === parsed.id);
+      const item = list.find((x) => x.id === parsed.id);
       if (!item) {
         return { type: "mp4", url: "error://Enlace no disponible" };
       }
@@ -1032,10 +554,9 @@ export default class extends Extension {
     return !!(r && r.url && !/^(error|about):/i.test(String(r.url)));
   }
 
-  // Resuelve el servidor primario en paralelo (gana el primer stream valido)
-  // y devuelve X-Servers, X-Primary-Server y X-Language para el selector y el
-  // failover de la app. Las URLs directas caducadas se descartan antes de
-  // probarlas.
+  // Resuelve el servidor primario por prioridad (Filemoon -> StreamWish ->
+  // DoodStream -> Voe) con timeout por servidor y devuelve X-Servers,
+  // X-Primary-Server y X-Language para el selector y el failover de la app.
   async resolveEntry(entry, itemId, gi, ui, language) {
     const servers = Array.isArray(entry && entry.servers) ? entry.servers.slice() : [];
     servers.sort((a, b) => rankServer(a.server) - rankServer(b.server));
@@ -1047,31 +568,43 @@ export default class extends Extension {
     }
     const lang = String(language || "");
 
-    const tasks = [];
+    let result = null;
+    let chosen = -1;
+
+    // 1) Resolucion fresca del embed, en orden de prioridad.
     for (let i = 0; i < servers.length; i++) {
       const opt = servers[i];
-      if (!opt) continue;
-      if (opt.embed) {
-        tasks.push(
-          this.limit(
-            this.resolveOne(
-              {
-                server: opt.server,
-                embed: opt.embed,
-                url: opt.url,
-                type: opt.type,
-                headers: opt.headers,
-              },
-              false
-            ).then((r) => ({ r: r, i: i })),
-            SERVER_TIMEOUT_MS,
-            null
-          )
+      if (!opt.embed) continue;
+      try {
+        const r = await this.limit(
+          this.resolveOne(
+            {
+              server: opt.server,
+              embed: opt.embed,
+              url: opt.url,
+              type: opt.type,
+              headers: opt.headers,
+            },
+            false
+          ),
+          SERVER_TIMEOUT_MS,
+          null
         );
-      }
-      if (opt.url && !this.isExpiredUrl(opt.url)) {
-        tasks.push(
-          this.limit(
+        if (this.okResult(r)) {
+          result = r;
+          chosen = i;
+          break;
+        }
+      } catch (_) {}
+    }
+
+    // 2) Respaldo: URL directa guardada en el catalogo (puede estar caducada).
+    if (!result) {
+      for (let i = 0; i < servers.length; i++) {
+        const opt = servers[i];
+        if (!opt.url) continue;
+        try {
+          const r = await this.limit(
             this.resolveOne(
               {
                 server: opt.server,
@@ -1080,17 +613,18 @@ export default class extends Extension {
                 headers: opt.headers,
               },
               true
-            ).then((r) => ({ r: r, i: i })),
+            ),
             SERVER_TIMEOUT_MS,
             null
-          )
-        );
+          );
+          if (this.okResult(r)) {
+            result = r;
+            chosen = i;
+            break;
+          }
+        } catch (_) {}
       }
     }
-
-    const picked = await this.firstOk(tasks);
-    const result = picked ? picked.r : null;
-    const chosen = picked ? picked.i : -1;
 
     const metaHeaders = {
       "X-Servers": JSON.stringify(map),
@@ -1128,7 +662,7 @@ export default class extends Extension {
       // Filemoon/Byse: si el catalogo ya trae un HLS directo vigente, se usa
       // al instante (1 peticion) sin resolver el captcha PoW, que en QuickJS
       // tarda varios segundos. Si caduco, se resuelve el embed como siempre.
-      if (srv === "filemoon" && opt.url && !this.isExpiredUrl(opt.url)) {
+      if (srv === "filemoon" && opt.url) {
         const directHeaders = {};
         if (opt.headers && typeof opt.headers === "object") {
           for (const k of Object.keys(opt.headers)) {
@@ -1147,42 +681,26 @@ export default class extends Extension {
         const key = srv + "|" + embed;
         const hit = this._resolved[key];
         let value = null;
-        if (
-          hit &&
-          hit.value &&
-          Date.now() - hit.at < RESOLVE_CACHE_MS &&
-          !this.isExpiredUrl(hit.value.url)
-        ) {
-          value = hit.value;
+        if (hit && Date.now() - hit.at < RESOLVE_CACHE_MS) {
+          value = hit.value || null;
         } else {
           if (srv === "filemoon") value = await this.byse(embed);
           else if (srv === "doodstream") value = await this.dood(embed, opt.headers);
           else if (srv === "streamwish") value = await this.streamwish(embed);
           else if (srv === "voe") value = await this.voe(embed);
           else value = await this.generic(embed);
-          // Solo se cachean resoluciones validas: un fallo no debe bloquear
-          // los reintentos durante los siguientes minutos.
-          if (value && value.url) {
-            this._resolved[key] = { at: Date.now(), value: value };
-          } else {
-            delete this._resolved[key];
-          }
+          this._resolved[key] = { at: Date.now(), value: value || null };
         }
         if (value) {
-          const out = {
+          return {
             type: value.type,
             url: this.fix(value.url),
             subtitles: value.subtitles || [],
             headers: Object.assign({}, value.headers || {}),
           };
-          if (out.type === "hls" || /\.m3u8/i.test(out.url)) {
-            if (await this.probe(out)) return out;
-          } else {
-            return out;
-          }
         }
       }
-      if (allowDirect !== false && opt.url && !this.isExpiredUrl(opt.url)) {
+      if (allowDirect !== false && opt.url) {
         const out = {
           type: opt.type || guessType(opt.url),
           url: this.fix(opt.url),
@@ -1195,11 +713,7 @@ export default class extends Extension {
           }
         }
         if (Object.keys(headers).length) out.headers = headers;
-        if (out.type === "hls" || /\.m3u8/i.test(out.url)) {
-          if (await this.probe(out)) return out;
-        } else {
-          return out;
-        }
+        return out;
       }
       return null;
     } catch (_) {
@@ -1218,19 +732,11 @@ export default class extends Extension {
       const parent = origin + "/e/" + id;
       const base = {
         "User-Agent": UA,
-        // El WAF de Byse bloquea Accept application/json en este POST.
-        "Accept": "*/*",
+        "Accept": "application/json, text/plain, */*",
         "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
         "X-Requested-With": "XMLHttpRequest",
         "Origin": origin,
         "Referer": parent,
-        // El WAF de Byse exige cabeceras de navegador en el POST de captcha.
-        "Sec-Fetch-Dest": "empty",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Site": "same-origin",
-        "sec-ch-ua": '"Microsoft Edge";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
-        "sec-ch-ua-mobile": "?0",
-        "sec-ch-ua-platform": '"Windows"',
       };
 
       const details = await this.jsonGet(origin + "/api/videos/" + id + "/embed/details", base);
@@ -1245,15 +751,8 @@ export default class extends Extension {
 
       await this.jsonGet(io + "/api/videos/" + id + "/embed/settings", frame);
 
-      // El reproductor actual exige atestacion de dispositivo (firma P-256 de
-      // un nonce) y envia ese fingerprint en captcha/verify/playback. Sin el,
-      // POST /embed/playback responde 403 (o 405 sin fingerprint).
-      const fp = await this.byseAttest(io, frame);
-
-      const viewer =
-        fp && fp.viewer_id ? fp.viewer_id : this.rnd(16) + this.rnd(16);
-      const device =
-        fp && fp.device_id ? fp.device_id : this.rnd(16) + this.rnd(16);
+      const viewer = this.rnd(16) + this.rnd(16);
+      const device = this.rnd(16) + this.rnd(16);
       const auth = Object.assign({}, frame, {
         "Cookie": "byse_viewer_id=" + viewer + "; byse_device_id=" + device,
       });
@@ -1261,7 +760,7 @@ export default class extends Extension {
       const captcha = await this.jsonPost(
         io + "/api/videos/" + id + "/embed/captcha",
         Object.assign({}, auth, { "Content-Type": "application/json" }),
-        fp ? JSON.stringify({ fingerprint: fp }) : "{}"
+        "{}"
       );
       if (!captcha || !captcha.pow_token) return null;
 
@@ -1281,57 +780,27 @@ export default class extends Extension {
       }
       if (solution === null) return null;
 
-      const verifyBody = { pow_token: captcha.pow_token, solution: solution };
-      if (fp) verifyBody.fingerprint = fp;
       const verify = await this.jsonPost(
         io + "/api/videos/" + id + "/embed/captcha/verify",
         Object.assign({}, auth, { "Content-Type": "application/json" }),
-        JSON.stringify(verifyBody)
+        JSON.stringify({ pow_token: captcha.pow_token, solution: solution })
       );
-      if (!verify || !verify.token || (verify.status && verify.status !== "ok")) {
-        return null;
-      }
+      if (!verify || !verify.token) return null;
 
-      let playback = null;
-      if (fp) {
-        playback = await this.jsonPost(
-          io + "/api/videos/" + id + "/embed/playback",
-          Object.assign({}, auth, {
-            "Content-Type": "application/json",
-            "Accept": "*/*",
-            "X-Captcha-Token": verify.token,
-          }),
-          JSON.stringify({ fingerprint: fp })
-        );
-      }
-      // Respaldo para hosts con la API anterior: GET con el token de captcha
-      // o POST con una huella local si la atestacion no estuvo disponible.
-      if (!playback || !playback.playback) {
-        playback = await this.jsonGet(
-          io + "/api/videos/" + id + "/embed/playback",
-          Object.assign({}, auth, {
-            "Accept": "*/*",
-            "X-Captcha-Token": verify.token,
-          })
-        );
-      }
-      if (!playback || !playback.playback) {
-        playback = await this.jsonPost(
-          io + "/api/videos/" + id + "/embed/playback",
-          Object.assign({}, auth, {
-            "Content-Type": "application/json",
-            "Accept": "*/*",
-            "X-Captcha-Token": verify.token,
-          }),
-          JSON.stringify({
-            fingerprint: fp || {
-              token: verify.token,
-              viewer_id: viewer,
-              device_id: device,
-            },
-          })
-        );
-      }
+      const playback = await this.jsonPost(
+        io + "/api/videos/" + id + "/embed/playback",
+        Object.assign({}, auth, {
+          "Content-Type": "application/json",
+          "X-Captcha-Token": verify.token,
+        }),
+        JSON.stringify({
+          fingerprint: {
+            token: verify.token,
+            viewer_id: viewer,
+            device_id: device,
+          },
+        })
+      );
       if (!playback || !playback.playback) return null;
 
       const data = this.byseDecrypt(playback.playback);
@@ -1356,97 +825,6 @@ export default class extends Extension {
         url: this.fix(pick),
         headers: { Referer: origin + "/", "User-Agent": UA },
         subtitles: [],
-      };
-    } catch (_) {
-      return null;
-    }
-  }
-
-  // Atestacion de dispositivo de Byse: /access/challenge -> firma ECDSA
-  // P-256 (SHA-256) del nonce -> /access/attest. El token resultante se
-  // reutiliza unos minutos para no repetir la firma en cada reproduccion.
-  async byseAttest(io, frame) {
-    try {
-      const now = Date.now();
-      const cache = this._byseAttest;
-      if (
-        cache &&
-        cache.io === io &&
-        cache.exp > now + 60000 &&
-        cache.token
-      ) {
-        return {
-          token: cache.token,
-          viewer_id: cache.viewer_id,
-          device_id: cache.device_id,
-        };
-      }
-      if (typeof CryptoJS === "undefined") return null;
-      if (!this._byseKey) this._byseKey = p256KeyPair();
-      const key = this._byseKey;
-      if (!key) return null;
-
-      const headers = Object.assign({}, frame, {
-        "Origin": io,
-        "Referer": io + "/",
-        "Content-Type": "application/json",
-      });
-      delete headers["x-embed-parent"];
-
-      const challenge = await this.jsonPost(
-        io + "/api/videos/access/challenge",
-        headers,
-        "{}"
-      );
-      if (!challenge || !challenge.challenge_id || !challenge.nonce) {
-        return null;
-      }
-
-      const hashHex = CryptoJS.SHA256(String(challenge.nonce)).toString(
-        CryptoJS.enc.Hex
-      );
-      const signature = p256Sign(key, hashHex);
-      if (!signature) return null;
-
-      const client = {
-        user_agent: UA,
-        platform: "Windows",
-        languages: ["es-ES", "es"],
-        timezone: "America/Mexico_City",
-      };
-      const body = {
-        viewer_id: "",
-        device_id: "",
-        challenge_id: challenge.challenge_id,
-        nonce: challenge.nonce,
-        signature: signature,
-        public_key: key.jwk,
-        client: client,
-        storage: {},
-        attributes: { entropy: "low" },
-      };
-      const att = await this.jsonPost(
-        io + "/api/videos/access/attest",
-        headers,
-        JSON.stringify(body)
-      );
-      if (!att || !att.token || !att.viewer_id || !att.device_id) {
-        return null;
-      }
-      let exp = now + 8 * 60 * 1000;
-      const parsedExp = Date.parse(String(att.expires_at || ""));
-      if (!isNaN(parsedExp)) exp = Math.min(exp, parsedExp);
-      this._byseAttest = {
-        io: io,
-        token: att.token,
-        viewer_id: att.viewer_id,
-        device_id: att.device_id,
-        exp: exp,
-      };
-      return {
-        token: att.token,
-        viewer_id: att.viewer_id,
-        device_id: att.device_id,
       };
     } catch (_) {
       return null;
@@ -2449,67 +1827,6 @@ export default class extends Extension {
     ]);
   }
 
-  // Detecta enlaces directos cuya firma ya expiro. En el catalogo los enlaces
-  // usan s=<epoch>&e=<duracion>; otros CDN usan e=<epoch>. Margen de 60 s.
-  isExpiredUrl(url) {
-    try {
-      const m = String(url || "").match(/\?([^#]*)/);
-      if (!m) return false;
-      const q = {};
-      for (const part of m[1].split("&")) {
-        const kv = part.split("=");
-        if (!kv[0]) continue;
-        const k = decodeURIComponent(kv[0]);
-        q[k] = decodeURIComponent(kv.slice(1).join("=") || "");
-      }
-      const now = Math.floor(Date.now() / 1000);
-      const e = parseInt(q.e, 10);
-      const s = parseInt(q.s, 10);
-      let expiry = 0;
-      if (!isNaN(e)) {
-        if (e > 1000000000) expiry = e;
-        else if (!isNaN(s) && s > 1000000000) expiry = s + e;
-      }
-      if (!expiry) {
-        for (const k of ["expires", "expire", "exp", "deadline"]) {
-          const v = parseInt(q[k], 10);
-          if (!isNaN(v) && v > 1000000000) {
-            expiry = v;
-            break;
-          }
-        }
-      }
-      return !!expiry && expiry <= now + 60;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  // Resuelve con el primer resultado valido de una lista de promesas.
-  firstOk(tasks) {
-    return new Promise((resolve) => {
-      let pending = tasks.length;
-      let done = false;
-      if (!pending) return resolve(null);
-      for (const t of tasks) {
-        Promise.resolve(t)
-          .then(
-            (r) => {
-              if (!done && r && r.r && this.okResult(r.r)) {
-                done = true;
-                resolve(r);
-              }
-            },
-            () => {}
-          )
-          .then(() => {
-            pending--;
-            if (!pending && !done) resolve(null);
-          });
-      }
-    });
-  }
-
   // Verifica que el stream resuelto responda de verdad (HLS master valido).
   async probe(result) {
     try {
@@ -2526,7 +1843,7 @@ export default class extends Extension {
           typeof setTimeout === "function"
             ? await Promise.race([
                 req,
-                new Promise((res) => setTimeout(() => res(""), PROBE_TIMEOUT_MS)),
+                new Promise((res) => setTimeout(() => res(""), 6000)),
               ])
             : await req;
       } catch (_) {
