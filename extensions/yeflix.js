@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         Yeflix
-// @version      v0.3.4
+// @version      v0.3.5
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
@@ -27,9 +27,10 @@ const RAW_URL =
   "https://raw.githubusercontent.com/yeflixlite/Anime/main/catalogo.json";
 
 const TOKEN_PREFIX = "yeflix://";
-const CACHE_MS = 60 * 1000;
-const RESOLVE_CACHE_MS = 5 * 60 * 1000;
-const SERVER_TIMEOUT_MS = 15000;
+const CACHE_MS = 30 * 60 * 1000;
+const RESOLVE_CACHE_MS = 15 * 60 * 1000;
+const SERVER_TIMEOUT_MS = 8000;
+const PROBE_TIMEOUT_MS = 4000;
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -375,6 +376,7 @@ export default class extends Extension {
   constructor() {
     super();
     this._items = null;
+    this._byId = {};
     this._loadedAt = 0;
     this._resolved = {};
   }
@@ -385,9 +387,14 @@ export default class extends Extension {
       return this._items;
     }
     try {
+      // Sin cache-busting en las cargas normales: el CDN de GitHub puede
+      // responder desde su cache y se evita bajar 10 MB cada vez. Solo una
+      // carga forzada agrega el parametro temporal.
       const sep = RAW_URL.indexOf("?") === -1 ? "?" : "&";
       const raw = await this.request("", {
-        headers: { "Miru-Url": RAW_URL + sep + "t=" + now },
+        headers: {
+          "Miru-Url": force ? RAW_URL + sep + "t=" + now : RAW_URL,
+        },
       });
       const data = typeof raw === "string" ? JSON.parse(raw) : raw;
       const list = Array.isArray(data)
@@ -397,6 +404,10 @@ export default class extends Extension {
         : [];
       this._items = list;
       this._loadedAt = now;
+      this._byId = {};
+      for (const item of list) {
+        if (item && item.id) this._byId[item.id] = item;
+      }
       return list;
     } catch (_) {
       if (this._items) return this._items;
@@ -452,7 +463,7 @@ export default class extends Extension {
   // opcion apunta a una entrada normalizada que incluye todos los servidores.
   async detail(id) {
     const list = await this.loadItems(false);
-    const item = list.find((x) => x.id === id);
+    const item = this._byId[id] || list.find((x) => x.id === id);
     if (!item) {
       return {
         title: "No encontrado",
@@ -485,7 +496,7 @@ export default class extends Extension {
     const parsed = parseToken(url);
     if (parsed) {
       const list = await this.loadItems(false);
-      const item = list.find((x) => x.id === parsed.id);
+      const item = this._byId[parsed.id] || list.find((x) => x.id === parsed.id);
       if (!item) {
         return { type: "mp4", url: "error://Enlace no disponible" };
       }
@@ -554,9 +565,10 @@ export default class extends Extension {
     return !!(r && r.url && !/^(error|about):/i.test(String(r.url)));
   }
 
-  // Resuelve el servidor primario por prioridad (Filemoon -> StreamWish ->
-  // DoodStream -> Voe) con timeout por servidor y devuelve X-Servers,
-  // X-Primary-Server y X-Language para el selector y el failover de la app.
+  // Resuelve el servidor primario en paralelo (gana el primer stream valido)
+  // y devuelve X-Servers, X-Primary-Server y X-Language para el selector y el
+  // failover de la app. Las URLs directas caducadas se descartan antes de
+  // probarlas.
   async resolveEntry(entry, itemId, gi, ui, language) {
     const servers = Array.isArray(entry && entry.servers) ? entry.servers.slice() : [];
     servers.sort((a, b) => rankServer(a.server) - rankServer(b.server));
@@ -568,43 +580,31 @@ export default class extends Extension {
     }
     const lang = String(language || "");
 
-    let result = null;
-    let chosen = -1;
-
-    // 1) Resolucion fresca del embed, en orden de prioridad.
+    const tasks = [];
     for (let i = 0; i < servers.length; i++) {
       const opt = servers[i];
-      if (!opt.embed) continue;
-      try {
-        const r = await this.limit(
-          this.resolveOne(
-            {
-              server: opt.server,
-              embed: opt.embed,
-              url: opt.url,
-              type: opt.type,
-              headers: opt.headers,
-            },
-            false
-          ),
-          SERVER_TIMEOUT_MS,
-          null
+      if (!opt) continue;
+      if (opt.embed) {
+        tasks.push(
+          this.limit(
+            this.resolveOne(
+              {
+                server: opt.server,
+                embed: opt.embed,
+                url: opt.url,
+                type: opt.type,
+                headers: opt.headers,
+              },
+              false
+            ).then((r) => ({ r: r, i: i })),
+            SERVER_TIMEOUT_MS,
+            null
+          )
         );
-        if (this.okResult(r)) {
-          result = r;
-          chosen = i;
-          break;
-        }
-      } catch (_) {}
-    }
-
-    // 2) Respaldo: URL directa guardada en el catalogo (puede estar caducada).
-    if (!result) {
-      for (let i = 0; i < servers.length; i++) {
-        const opt = servers[i];
-        if (!opt.url) continue;
-        try {
-          const r = await this.limit(
+      }
+      if (opt.url && !this.isExpiredUrl(opt.url)) {
+        tasks.push(
+          this.limit(
             this.resolveOne(
               {
                 server: opt.server,
@@ -613,18 +613,17 @@ export default class extends Extension {
                 headers: opt.headers,
               },
               true
-            ),
+            ).then((r) => ({ r: r, i: i })),
             SERVER_TIMEOUT_MS,
             null
-          );
-          if (this.okResult(r)) {
-            result = r;
-            chosen = i;
-            break;
-          }
-        } catch (_) {}
+          )
+        );
       }
     }
+
+    const picked = await this.firstOk(tasks);
+    const result = picked ? picked.r : null;
+    const chosen = picked ? picked.i : -1;
 
     const metaHeaders = {
       "X-Servers": JSON.stringify(map),
@@ -662,7 +661,7 @@ export default class extends Extension {
       // Filemoon/Byse: si el catalogo ya trae un HLS directo vigente, se usa
       // al instante (1 peticion) sin resolver el captcha PoW, que en QuickJS
       // tarda varios segundos. Si caduco, se resuelve el embed como siempre.
-      if (srv === "filemoon" && opt.url) {
+      if (srv === "filemoon" && opt.url && !this.isExpiredUrl(opt.url)) {
         const directHeaders = {};
         if (opt.headers && typeof opt.headers === "object") {
           for (const k of Object.keys(opt.headers)) {
@@ -681,26 +680,42 @@ export default class extends Extension {
         const key = srv + "|" + embed;
         const hit = this._resolved[key];
         let value = null;
-        if (hit && Date.now() - hit.at < RESOLVE_CACHE_MS) {
-          value = hit.value || null;
+        if (
+          hit &&
+          hit.value &&
+          Date.now() - hit.at < RESOLVE_CACHE_MS &&
+          !this.isExpiredUrl(hit.value.url)
+        ) {
+          value = hit.value;
         } else {
           if (srv === "filemoon") value = await this.byse(embed);
           else if (srv === "doodstream") value = await this.dood(embed, opt.headers);
           else if (srv === "streamwish") value = await this.streamwish(embed);
           else if (srv === "voe") value = await this.voe(embed);
           else value = await this.generic(embed);
-          this._resolved[key] = { at: Date.now(), value: value || null };
+          // Solo se cachean resoluciones validas: un fallo no debe bloquear
+          // los reintentos durante los siguientes minutos.
+          if (value && value.url) {
+            this._resolved[key] = { at: Date.now(), value: value };
+          } else {
+            delete this._resolved[key];
+          }
         }
         if (value) {
-          return {
+          const out = {
             type: value.type,
             url: this.fix(value.url),
             subtitles: value.subtitles || [],
             headers: Object.assign({}, value.headers || {}),
           };
+          if (out.type === "hls" || /\.m3u8/i.test(out.url)) {
+            if (await this.probe(out)) return out;
+          } else {
+            return out;
+          }
         }
       }
-      if (allowDirect !== false && opt.url) {
+      if (allowDirect !== false && opt.url && !this.isExpiredUrl(opt.url)) {
         const out = {
           type: opt.type || guessType(opt.url),
           url: this.fix(opt.url),
@@ -713,7 +728,11 @@ export default class extends Extension {
           }
         }
         if (Object.keys(headers).length) out.headers = headers;
-        return out;
+        if (out.type === "hls" || /\.m3u8/i.test(out.url)) {
+          if (await this.probe(out)) return out;
+        } else {
+          return out;
+        }
       }
       return null;
     } catch (_) {
@@ -732,11 +751,19 @@ export default class extends Extension {
       const parent = origin + "/e/" + id;
       const base = {
         "User-Agent": UA,
-        "Accept": "application/json, text/plain, */*",
+        // El WAF de Byse bloquea Accept application/json en este POST.
+        "Accept": "*/*",
         "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
         "X-Requested-With": "XMLHttpRequest",
         "Origin": origin,
         "Referer": parent,
+        // El WAF de Byse exige cabeceras de navegador en el POST de captcha.
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
+        "sec-ch-ua": '"Microsoft Edge";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
       };
 
       const details = await this.jsonGet(origin + "/api/videos/" + id + "/embed/details", base);
@@ -785,22 +812,36 @@ export default class extends Extension {
         Object.assign({}, auth, { "Content-Type": "application/json" }),
         JSON.stringify({ pow_token: captcha.pow_token, solution: solution })
       );
-      if (!verify || !verify.token) return null;
+      if (!verify || !verify.token || (verify.status && verify.status !== "ok")) {
+        return null;
+      }
 
-      const playback = await this.jsonPost(
+      // Sin atestacion de huella el reproductor nuevo pide el playback con GET
+      // y el token de captcha; el POST con huella falsa devuelve 403.
+      let playback = await this.jsonGet(
         io + "/api/videos/" + id + "/embed/playback",
         Object.assign({}, auth, {
-          "Content-Type": "application/json",
+          "Accept": "*/*",
           "X-Captcha-Token": verify.token,
-        }),
-        JSON.stringify({
-          fingerprint: {
-            token: verify.token,
-            viewer_id: viewer,
-            device_id: device,
-          },
         })
       );
+      if (!playback || !playback.playback) {
+        playback = await this.jsonPost(
+          io + "/api/videos/" + id + "/embed/playback",
+          Object.assign({}, auth, {
+            "Content-Type": "application/json",
+            "Accept": "*/*",
+            "X-Captcha-Token": verify.token,
+          }),
+          JSON.stringify({
+            fingerprint: {
+              token: verify.token,
+              viewer_id: viewer,
+              device_id: device,
+            },
+          })
+        );
+      }
       if (!playback || !playback.playback) return null;
 
       const data = this.byseDecrypt(playback.playback);
@@ -1827,6 +1868,67 @@ export default class extends Extension {
     ]);
   }
 
+  // Detecta enlaces directos cuya firma ya expiro. En el catalogo los enlaces
+  // usan s=<epoch>&e=<duracion>; otros CDN usan e=<epoch>. Margen de 60 s.
+  isExpiredUrl(url) {
+    try {
+      const m = String(url || "").match(/\?([^#]*)/);
+      if (!m) return false;
+      const q = {};
+      for (const part of m[1].split("&")) {
+        const kv = part.split("=");
+        if (!kv[0]) continue;
+        const k = decodeURIComponent(kv[0]);
+        q[k] = decodeURIComponent(kv.slice(1).join("=") || "");
+      }
+      const now = Math.floor(Date.now() / 1000);
+      const e = parseInt(q.e, 10);
+      const s = parseInt(q.s, 10);
+      let expiry = 0;
+      if (!isNaN(e)) {
+        if (e > 1000000000) expiry = e;
+        else if (!isNaN(s) && s > 1000000000) expiry = s + e;
+      }
+      if (!expiry) {
+        for (const k of ["expires", "expire", "exp", "deadline"]) {
+          const v = parseInt(q[k], 10);
+          if (!isNaN(v) && v > 1000000000) {
+            expiry = v;
+            break;
+          }
+        }
+      }
+      return !!expiry && expiry <= now + 60;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Resuelve con el primer resultado valido de una lista de promesas.
+  firstOk(tasks) {
+    return new Promise((resolve) => {
+      let pending = tasks.length;
+      let done = false;
+      if (!pending) return resolve(null);
+      for (const t of tasks) {
+        Promise.resolve(t)
+          .then(
+            (r) => {
+              if (!done && r && r.r && this.okResult(r.r)) {
+                done = true;
+                resolve(r);
+              }
+            },
+            () => {}
+          )
+          .then(() => {
+            pending--;
+            if (!pending && !done) resolve(null);
+          });
+      }
+    });
+  }
+
   // Verifica que el stream resuelto responda de verdad (HLS master valido).
   async probe(result) {
     try {
@@ -1843,7 +1945,7 @@ export default class extends Extension {
           typeof setTimeout === "function"
             ? await Promise.race([
                 req,
-                new Promise((res) => setTimeout(() => res(""), 6000)),
+                new Promise((res) => setTimeout(() => res(""), PROBE_TIMEOUT_MS)),
               ])
             : await req;
       } catch (_) {

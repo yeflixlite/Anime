@@ -1,8 +1,8 @@
 [
     {
         "author": "YeaniFlix",
-        "description": "Anime en español vía AnimeFLV (Byse y MP4Upload)",
-        "icon": "https://animeflv.at/wp-content/themes/animeflv/assets/img/logo.png",
+        "description": "Anime en español (Japonés sub. español y Latino) vía JKAnime",
+        "icon": "https://cdn.jkdesa.com/assets3/css/img/favicon.ico",
         "lang": "es",
         "license": "MIT",
         "name": "Anime Premium",
@@ -10,8 +10,8 @@
         "package": "animepremium",
         "type": "bangumi",
         "url": "https://raw.githubusercontent.com/yeflixlite/Anime/main/extensions/animepremium.js",
-        "version": "v0.1.0",
-        "webSite": "https://animeflv.at"
+        "version": "v0.2.0",
+        "webSite": "https://jkanime.net"
     },
     {
         "author": "YeaniFlix",
@@ -66,10 +66,10 @@
         "package": "yeflix",
         "type": "bangumi",
         "url": "https://raw.githubusercontent.com/yeflixlite/Anime/main/extensions/yeflix.js",
-        "version": "v0.3.4",
+        "version": "v0.3.5",
         "webSite": "https://raw.githubusercontent.com/yeflixlite/Anime/main",
-        "sha256": "4b7fec48a7a4c9d96329912c7b27cda5e37df90361829c33f6aefcf6e4187895",
-        "size": 66848,
-        "versionCode": 303
+        "sha256": "987ae3eed6560d31ff4533c9af55091aa4ce709fd7cb8d80a3f54f3f23fb63b0",
+        "size": 72553,
+        "versionCode": 304
     }
 ]
