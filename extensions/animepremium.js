@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         Anime Premium
-// @version      v0.2.0
+// @version      v0.2.1
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
@@ -289,16 +289,13 @@ export default class extends Extension {
       eps = await this.loadEpisodes(full, html, animeId);
     }
     if (!eps.length) {
+      // Anime sin episodios publicados (p. ej. temporadas proximas) o ficha
+      // que el sitio entrega vacia: no inventar un enlace roto a la ficha.
       return {
         title: info.title || "Anime Premium",
         cover: info.cover || "",
         desc: info.desc || "",
-        episodes: [
-          {
-            title: langList.length ? langList[0].label : "Episodios",
-            urls: [{ name: "Ver online", url: full }],
-          },
-        ],
+        episodes: [],
       };
     }
 
@@ -445,19 +442,91 @@ export default class extends Extension {
     return res;
   }
 
+  episodeBase(pageUrl) {
+    return String(pageUrl || "")
+      .split("#")[0]
+      .split("?")[0]
+      .replace(/\/+$/, "");
+  }
+
+  // Respaldo cuando la API de episodios falla (sesion caducada/CSRF): usa el
+  // ultimo episodio visible y el contador de la ficha para construir 1..N.
+  fallbackEpisodes(html, pageUrl) {
+    const s = String(html || "");
+    const base = this.episodeBase(pageUrl);
+    if (!base) return [];
+    const byNum = {};
+    let max = 0;
+    const lastHref =
+      (s.match(/id=["']uep["'][^>]*href=["']([^"']+)["']/i) ||
+        s.match(/href=["']([^"']+)["'][^>]*id=["']uep["']/i) || [])[1] || "";
+    if (lastHref) {
+      const m = lastHref.match(/\/(\d+(?:\.\d+)?)\/?$/);
+      if (m) max = Math.max(max, parseFloat(m[1]) || 0);
+    }
+    const countMatch = s.match(/Episodios:\s*<\/span>\s*(\d+)/i);
+    if (countMatch) max = Math.max(max, parseInt(countMatch[1], 10) || 0);
+    const legacy = this.jsonVar(s, "episodes");
+    if (Array.isArray(legacy)) {
+      for (const it of legacy) {
+        const num = Array.isArray(it)
+          ? it[0]
+          : it && (it.number !== undefined ? it.number : it.episode);
+        const href = Array.isArray(it)
+          ? it[2] || it[1]
+          : (it && (it.url || it.link)) || "";
+        const n = String(num === undefined || num === null ? "" : num)
+          .replace(/^0+(?=\d)/, "")
+          .trim();
+        if (!n) continue;
+        const url = /^https?:\/\//i.test(String(href))
+          ? this.fix(String(href))
+          : base + "/" + encodeURIComponent(n) + "/";
+        byNum[n] = { name: "Episodio " + n, url: url };
+        const v = parseFloat(n);
+        if (v > max) max = v;
+      }
+    }
+    for (let i = 1; i <= max; i++) {
+      const k = String(i);
+      if (!byNum[k]) {
+        byNum[k] = {
+          name: "Episodio " + k,
+          url: base + "/" + i + "/",
+        };
+      }
+    }
+    return Object.keys(byNum)
+      .sort((a, b) => (parseFloat(a) || 0) - (parseFloat(b) || 0))
+      .map((k) => byNum[k]);
+  }
+
   async loadEpisodes(pageUrl, html, animeId) {
-    const path = pageUrl
-      .replace(/^https?:\/\/[^\/]+\//i, "")
-      .split(/[\/?#]/)[0]
-      .trim();
-    const slug = path || "";
-    if (!slug) return [];
-    const token =
+    const baseUrl = this.episodeBase(pageUrl);
+    if (!baseUrl) return [];
+    let token =
       (String(html).match(
         /<meta[^>]*name=["']csrf-token["'][^>]*content=["']([^"']+)/i
       ) || [])[1] || "";
-    const first = await this.episodesPage(animeId, 1, token, pageUrl);
-    if (!first || typeof first !== "object") return [];
+    let first = await this.episodesPage(animeId, 1, token, pageUrl);
+    if (!first || typeof first !== "object") {
+      // La sesion puede haber caducado: renovar la ficha (y su cookie) y
+      // reintentar una vez antes de usar el respaldo por ultimo episodio.
+      try {
+        const retryHtml = await this.get(pageUrl, SITE + "/");
+        if (retryHtml) {
+          token =
+            (String(retryHtml).match(
+              /<meta[^>]*name=["']csrf-token["'][^>]*content=["']([^"']+)/i
+            ) || [])[1] || token;
+          html = retryHtml;
+        }
+      } catch (_) {}
+      first = await this.episodesPage(animeId, 1, token, pageUrl);
+    }
+    if (!first || typeof first !== "object") {
+      return this.fallbackEpisodes(html, pageUrl);
+    }
     const data = Array.isArray(first.data) ? first.data : [];
     const total = parseInt(first.total, 10) || data.length;
     const lastPage = parseInt(first.last_page, 10) || 1;
@@ -473,7 +542,7 @@ export default class extends Extension {
       if (!byNum[n]) {
         byNum[n] = {
           name: "Episodio " + n,
-          url: SITE + "/" + slug + "/" + encodeURIComponent(n) + "/",
+          url: baseUrl + "/" + encodeURIComponent(n) + "/",
         };
       }
     };
@@ -513,7 +582,7 @@ export default class extends Extension {
           if (!byNum[k]) {
             byNum[k] = {
               name: "Episodio " + i,
-              url: SITE + "/" + slug + "/" + i + "/",
+              url: baseUrl + "/" + i + "/",
             };
           }
         }
@@ -525,7 +594,9 @@ export default class extends Extension {
       const nb = parseFloat(b);
       return (isNaN(na) ? 0 : na) - (isNaN(nb) ? 0 : nb);
     });
-    return nums.map((n) => byNum[n]);
+    const out = nums.map((n) => byNum[n]);
+    if (!out.length) return this.fallbackEpisodes(html, pageUrl);
+    return out;
   }
 
   // ------------------------------------------------------------------ watch
@@ -678,7 +749,7 @@ export default class extends Extension {
     const add = (name, embed, langId) => {
       if (!embed) return;
       const pri = this.priorityOf(name, embed);
-      if (pri > 4) return;
+      if (pri > 8) return;
       const lid = String(langId || selected.id || "1");
       const key = name + "|" + embed + "|" + lid;
       if (seen[key]) return;
@@ -702,7 +773,9 @@ export default class extends Extension {
       if (low.indexOf("desu") === -1 && low.indexOf("magi") === -1) {
         if (/\/jkplayer\/umv\b/i.test(src)) name = "Magi";
         else if (/\/jkplayer\/um\b/i.test(src)) name = "Desu";
-        else continue;
+        else if (/\/jkplayer\/jk\b/i.test(src) || low.indexOf("desuka") !== -1)
+          name = name || "Desuka";
+        else name = name || "Servidor";
       }
       if (name.toLowerCase().indexOf("desu") !== -1) name = "Desu";
       else if (name.toLowerCase().indexOf("magi") !== -1) name = "Magi";
@@ -728,7 +801,8 @@ export default class extends Extension {
         )
           name = "StreamWish";
         else if (VOE_RE.test(embed) || /^voe$/i.test(sname)) name = "Voe";
-        else continue;
+        else if (sname && !/^(mediafire|mega)$/i.test(sname)) name = sname;
+        else name = (embed.match(/^https?:\/\/([^\/]+)/i) || [])[1] || "Servidor";
         const langId =
           item.lang !== undefined && item.lang !== null
             ? String(item.lang)
@@ -799,7 +873,10 @@ export default class extends Extension {
     if (n.indexOf("desu") !== -1 || /\/jkplayer\/um\?/i.test(u)) return 2;
     if (n.indexOf("magi") !== -1 || /\/jkplayer\/umv\?/i.test(u)) return 3;
     if (n.indexOf("voe") !== -1 || VOE_RE.test(u)) return 4;
-    return 9;
+    if (n.indexOf("desuka") !== -1 || /\/jkplayer\/jk\?/i.test(u)) return 5;
+    if (/vidhide|vidara|vids\.st|savefiles|dood|streamhide/i.test(n + " " + u))
+      return 6;
+    return 7;
   }
 
   async resolveServer(srv, referer) {
