@@ -81,17 +81,6 @@ const VSEMBED_HOSTS = [
 const VOE_OPTION_RE =
   /voe\.sx|v-?o-?e\.|derricknationtop|johnfullwonder|charlestoughrace|timmaybealready|richardquestionbuilding|nicolehappyoutside|rebeccapracticeloss|allisonargueworker|reitshof/i;
 
-// Solo los items de gnula.life tienen Voe bloqueado por ALTCHA. CineCalidad y
-// el resto conservan Voe como servidor alternativo.
-function isGnulaItem(item) {
-  const src = String((item && item.sourceUrl) || "");
-  const host = ((src.match(/^https?:\/\/([^\/?#]+)/i) || [])[1] || "")
-    .toLowerCase()
-    .replace(/^www\./, "")
-    .replace(/:\d+$/, "");
-  return host === "gnula.life" || host.endsWith(".gnula.life");
-}
-
 function isVoeOption(server, embed, url) {
   const s = String(server || "").toLowerCase().trim();
   if (s === "voe") return true;
@@ -225,7 +214,6 @@ function languageFromTitle(title) {
 function collectServers(entry, opts) {
   const out = [];
   const seen = {};
-  const dropVoe = !!(opts && opts.dropVoe);
   const add = (s) => {
     if (!s) return;
     const embed = String(s.embed || "").trim();
@@ -234,7 +222,6 @@ function collectServers(entry, opts) {
     let server = String(s.server || "").trim().toLowerCase();
     if (!server || server === "manual") server = serverOf(embed) || serverOf(url);
     if (!server) server = "generic";
-    if (dropVoe && (server === "voe" || isVoeOption(s.server, embed, url))) return;
     const key = server + "|" + (embed || url);
     if (seen[key]) return;
     seen[key] = true;
@@ -276,7 +263,6 @@ function pushServer(ep, server) {
 // - Grupos por idioma/temporada se conservan tal cual, completando servers[].
 function normalizeItem(item) {
   const rawGroups = item && Array.isArray(item.groups) ? item.groups : [];
-  const dropVoe = isGnulaItem(item);
   const out = [];
   const byTitle = {};
   const ensure = (title) => {
@@ -317,7 +303,7 @@ function normalizeItem(item) {
         og._byName[name] = ep;
         og.urls.push(ep);
       }
-      for (const s of collectServers(u, { dropVoe })) pushServer(ep, s);
+      for (const s of collectServers(u, {})) pushServer(ep, s);
     }
   }
 
@@ -339,9 +325,8 @@ function normalizeItem(item) {
 // grupos-por-servidor que comparten nombre de episodio.
 function legacyEntry(item, rawGroup, rawUrl) {
   if (!rawUrl) return null;
-  const dropVoe = isGnulaItem(item);
   const ep = { name: String(rawUrl.name || "Reproducir"), servers: [], _seen: {} };
-  for (const s of collectServers(rawUrl, { dropVoe })) pushServer(ep, s);
+  for (const s of collectServers(rawUrl, {})) pushServer(ep, s);
   if (rawGroup && isServerGroup(rawGroup)) {
     const rawIndex = (rawGroup.urls || []).indexOf(rawUrl);
     const groups = item && Array.isArray(item.groups) ? item.groups : [];
@@ -352,7 +337,7 @@ function legacyEntry(item, rawGroup, rawUrl) {
         (u) => u && String(u.name || "") === String(rawUrl.name || "")
       );
       if (!match && rawIndex >= 0 && rawIndex < list.length) match = list[rawIndex];
-      if (match) for (const s of collectServers(match, { dropVoe })) pushServer(ep, s);
+      if (match) for (const s of collectServers(match, {})) pushServer(ep, s);
     }
   }
   ep.servers.sort((a, b) => rankServer(a.server) - rankServer(b.server));
