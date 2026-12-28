@@ -1,53 +1,47 @@
 // ==MiruExtension==
 // @name         Anime Premium
-// @version      v0.2.1
+// @version      v0.3.0
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
 // @package      animepremium
 // @type         bangumi
-// @icon         https://cdn.jkdesa.com/assets3/css/img/favicon.ico
-// @webSite      https://jkanime.net
+// @icon         https://animeav1.com/favicon.png
+// @webSite      https://animeav1.com/
 // @nsfw         false
 // ==/MiruExtension==
 
-// Anime Premium (https://jkanime.net) - Anime en espanol (sub y latino).
+// Anime Premium (https://animeav1.com/) - Anime en espanol (SUB / DUB).
 //
-//   Catalogo : /directorio?p=<page>  -> var animes = {...JSON paginado...}
-//   Busqueda : /buscar?q=<q>&p=<page> -> tarjetas div.anime__item
-//   Detalle  : /<slug>/               -> data-anime, csrf-token, idiomas
-//              POST /ajax/episodes/<id>/<pag> con _token y cookies de sesion
-//   Episodio : /<slug>/<num>/         -> var video[] (Tengu/Desu/Magi),
-//              botones .btn-show con clase lg_<lang>, var servers[] (base64)
-//   Playlist : /jkplayer/um (Desu) y /jkplayer/umv (Magi) entregan el m3u8.
+//   Catalogo : /catalogo?page=<n>              -> payload SSR {results:[...], pagination}
+//   Busqueda : /catalogo?search=<q>&page=<n>   -> mismo payload SSR
+//   Detalle  : /media/<slug>                   -> payload SSR {media:{...episodes}}
+//   Episodio : /media/<slug>/<num>             -> payload SSR {media, episode, embeds, downloads}
+//   Embeds   : HLS (Zilla), UPNShare (Turbooro), Byse, MP4Upload, StreamWish, Voe.
+//
+// El payload SSR de SvelteKit viene como literal JS (con referencias sueltas
+// como `category:a` o `void 0`), por eso se parsea con un lector tolerante en
+// vez de JSON.parse o expresiones regulares sobre el HTML.
+//
+// Voe queda excluido: nunca se lista en X-Servers ni se intenta resolver.
 //
 // Prioridad de servidores:
-//   1. Filemoon (Byse)
-//   2. StreamWish
-//   3. Desu
-//   4. Magi
-//   5. Voe
-//
-// Los idiomas se leen de #deflang (p. ej. 1=Japones Sub. Espanol,
-// 3=Espanol latino). X-Language, los grupos del detalle y el filtrado de
-// servidores respetan el idioma seleccionado.
+//   1. Byse
+//   2. HLS (Zilla)
+//   3. UPNShare (TurboEmbed)
+//   4. MP4Upload
+//   5. StreamWish / vsembed
+//   6. Otros
 
-const SITE = "https://jkanime.net";
+const SITE = "https://animeav1.com";
+const SITE_URL = "https://animeav1.com/";
+const CDN = "https://cdn.animeav1.com";
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
-const BYSE_RE = /(byse|filemoon|filemooon|moonplayer|398fitus)/i;
+const BYSE_RE = /(byse|byselapuix|filemoon|filemooon|moonplayer|398fitus)/i;
 const VOE_RE =
   /(voe\.sx|v-?o-?e\.|voe-video|derricknationtop|johnfullwonder|charlestoughrace|timmaybealready|richardquestionbuilding|nicolehappyoutside|rebeccapracticeloss|reitshof|ashleyhardat)/i;
-const VOE_MIRRORS = [
-  "derricknationtop.com",
-  "johnfullwonder.com",
-  "charlestoughrace.com",
-  "timmaybealready.com",
-  "richardquestionbuilding.com",
-  "nicolehappyoutside.com",
-  "rebeccapracticeloss.com",
-];
 const SW_HOSTS = [
   "playnixes.com",
   "hglamioz.com",
@@ -75,205 +69,848 @@ const VSEMBED_HOSTS = [
   "s1.radiantwaveholdings.site",
   "s1.trendwavemetro.cyou",
 ];
+const TURBO_ORIGIN = "https://turboembed.com";
+const TURBO_HOSTS = [
+  "s9.sunrisebridgegroup.space",
+  "s9.silverstreamcreative.shop",
+  "s9.redwooddigitalventures.shop",
+];
 const PROBE_TIMEOUT_MS = 4000;
-const RESOLVE_TIMEOUT_MS = 9000;
+const RESOLVE_TIMEOUT_MS = 15000;
+
+// ---- ECDSA P-256 sin BigInt (QuickJS no lo expone) ----
+// Byse exige firmar el nonce de /api/videos/access/challenge con una clave
+// P-256 y enviar la clave publica en JWK. Se usan 16 limbos de 16 bits y
+// reduccion propia para el primo P-256; la firma sale en formato compacto
+// r||s (64 bytes) codificado en base64url, igual que WebCrypto/noble.
+const P256_P = p256Hex(
+  "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
+);
+const P256_PM2 = p256Hex(
+  "ffffffff00000001000000000000000000000000fffffffffffffffffffffffd"
+);
+const P256_N = p256Hex(
+  "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+);
+const P256_NHALF = p256ShiftRight1(P256_N);
+const P256_GX = p256Hex(
+  "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+);
+const P256_GY = p256Hex(
+  "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+);
+const P256_ZERO = p256Zeros(16);
+const P256_ONE = p256Hex(
+  "0000000000000000000000000000000000000000000000000000000000000001"
+);
+
+function p256Zeros(n) {
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = 0;
+  return out;
+}
+
+function p256Hex(hex) {
+  const out = p256Zeros(16);
+  let s = String(hex || "").replace(/^0x/i, "");
+  while (s.length < 64) s = "0" + s;
+  for (let i = 0; i < 16; i++) {
+    out[i] = parseInt(s.slice(60 - i * 4, 64 - i * 4), 16) | 0;
+  }
+  return out;
+}
+
+function p256Trim(a) {
+  while (a.length > 1 && a[a.length - 1] === 0) a.pop();
+  return a;
+}
+
+function p256Cmp(a, b) {
+  const n = Math.max(a.length, b.length);
+  for (let i = n - 1; i >= 0; i--) {
+    const x = a[i] || 0;
+    const y = b[i] || 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+function p256IsZero(a) {
+  for (let i = 0; i < a.length; i++) if (a[i]) return false;
+  return true;
+}
+
+function p256Carry(a) {
+  for (let i = 0; i < a.length; i++) {
+    const v = a[i];
+    if (v >= 65536 || v < 0) {
+      const c = Math.floor(v / 65536);
+      a[i] = v - c * 65536;
+      if (i + 1 === a.length) a.push(0);
+      a[i + 1] += c;
+    }
+  }
+  return a;
+}
+
+function p256AddRaw(a, b) {
+  const n = Math.max(a.length, b.length);
+  const out = p256Zeros(n + 1);
+  let carry = 0;
+  for (let i = 0; i < n; i++) {
+    const s = (a[i] || 0) + (b[i] || 0) + carry;
+    if (s >= 65536) {
+      out[i] = s - 65536;
+      carry = 1;
+    } else {
+      out[i] = s;
+      carry = 0;
+    }
+  }
+  out[n] = carry;
+  return out;
+}
+
+function p256SubRaw(a, b) {
+  const n = Math.max(a.length, b.length);
+  const out = p256Zeros(n);
+  let borrow = 0;
+  for (let i = 0; i < n; i++) {
+    let d = (a[i] || 0) - (b[i] || 0) - borrow;
+    if (d < 0) {
+      d += 65536;
+      borrow = 1;
+    } else {
+      borrow = 0;
+    }
+    out[i] = d;
+  }
+  return out;
+}
+
+// Reduce modulo p usando p = 2^256 - 2^224 + 2^192 + 2^96 - 1:
+// 2^256 == 2^224 - 2^192 - 2^96 + 1 (mod p).
+function p256Fold(a) {
+  p256Carry(a);
+  p256Trim(a);
+  let guard = 0;
+  while (a.length > 16 && guard++ < 24) {
+    const high = a.slice(16);
+    const out = p256Zeros(16 + high.length + 14);
+    for (let i = 0; i < 16; i++) out[i] = a[i];
+    for (let i = 0; i < high.length; i++) {
+      const v = high[i];
+      if (!v) continue;
+      out[i] += v;
+      out[i + 6] -= v;
+      out[i + 12] -= v;
+      out[i + 14] += v;
+    }
+    out.push(0);
+    p256Carry(out);
+    p256Trim(out);
+    a = out;
+  }
+  while (a.length < 16) a.push(0);
+  if (a.length > 16) a = a.slice(0, 16);
+  guard = 0;
+  while (p256Cmp(a, P256_P) >= 0 && guard++ < 4) {
+    a = p256SubRaw(a, P256_P).slice(0, 16);
+  }
+  return a;
+}
+
+function p256Reduce(a) {
+  const r = p256Zeros(17);
+  for (let i = 0; i < a.length && i < 17; i++) r[i] = a[i];
+  p256Carry(r);
+  return p256Fold(r);
+}
+
+function p256Add(a, b) {
+  return p256Reduce(p256AddRaw(a, b));
+}
+
+function p256Sub(a, b) {
+  const s = p256AddRaw(a, P256_P);
+  return p256Reduce(p256SubRaw(s, b));
+}
+
+function p256Mul(a, b) {
+  const acc = p256Zeros(33);
+  for (let i = 0; i < 16; i++) {
+    const ai = a[i];
+    if (!ai) continue;
+    let carry = 0;
+    for (let j = 0; j < 16; j++) {
+      const t = acc[i + j] + ai * b[j] + carry;
+      const c = Math.floor(t / 65536);
+      acc[i + j] = t - c * 65536;
+      carry = c;
+    }
+    acc[i + 16] += carry;
+  }
+  return p256Fold(acc);
+}
+
+function p256Sqr(a) {
+  return p256Mul(a, a);
+}
+
+function p256Inv(a) {
+  let r = P256_ONE.slice();
+  for (let i = 255; i >= 0; i--) {
+    r = p256Sqr(r);
+    if ((P256_PM2[i >> 4] >> (i & 15)) & 1) r = p256Mul(r, a);
+  }
+  return r;
+}
+
+function p256FromBytes(arr) {
+  const out = p256Zeros(16);
+  for (let i = 0; i < 16; i++) {
+    out[i] = ((arr[30 - 2 * i] & 255) << 8) | (arr[31 - 2 * i] & 255);
+  }
+  return out;
+}
+
+function p256ToBytes(a) {
+  const out = p256Zeros(32);
+  for (let i = 0; i < 16; i++) {
+    out[30 - 2 * i] = (a[i] >> 8) & 255;
+    out[31 - 2 * i] = a[i] & 255;
+  }
+  return out;
+}
+
+function p256BytesHex(hex) {
+  const s = String(hex || "");
+  const out = p256Zeros(s.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16) & 255;
+  }
+  return out;
+}
+
+function p256B64uBytes(arr) {
+  const A =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  let out = "";
+  let i = 0;
+  while (i + 2 < arr.length) {
+    const n = (arr[i] << 16) | (arr[i + 1] << 8) | arr[i + 2];
+    out +=
+      A.charAt((n >> 18) & 63) +
+      A.charAt((n >> 12) & 63) +
+      A.charAt((n >> 6) & 63) +
+      A.charAt(n & 63);
+    i += 3;
+  }
+  const rem = arr.length - i;
+  if (rem === 1) {
+    const n = arr[i] << 16;
+    out += A.charAt((n >> 18) & 63) + A.charAt((n >> 12) & 63);
+  } else if (rem === 2) {
+    const n = (arr[i] << 16) | (arr[i + 1] << 8);
+    out +=
+      A.charAt((n >> 18) & 63) +
+      A.charAt((n >> 12) & 63) +
+      A.charAt((n >> 6) & 63);
+  }
+  return out;
+}
+
+function p256Double(P) {
+  if (!P || P.inf) {
+    return { inf: true, X: P256_ZERO, Y: P256_ZERO, Z: P256_ZERO };
+  }
+  const X = P.X;
+  const Y = P.Y;
+  const Z = P.Z;
+  const delta = p256Sqr(Z);
+  const gamma = p256Sqr(Y);
+  const beta = p256Mul(X, gamma);
+  const t = p256Mul(p256Sub(X, delta), p256Add(X, delta));
+  const t2 = p256Add(t, t);
+  const alpha = p256Add(t2, t);
+  const beta2 = p256Add(beta, beta);
+  const beta4 = p256Add(beta2, beta2);
+  const beta8 = p256Add(beta4, beta4);
+  const X3 = p256Sub(p256Sqr(alpha), beta8);
+  const yz = p256Add(Y, Z);
+  const Z3 = p256Sub(p256Sub(p256Sqr(yz), gamma), delta);
+  const gamma2 = p256Sqr(gamma);
+  const g2 = p256Add(gamma2, gamma2);
+  const g4 = p256Add(g2, g2);
+  const g8 = p256Add(g4, g4);
+  const Y3 = p256Sub(p256Mul(alpha, p256Sub(beta4, X3)), g8);
+  return { inf: false, X: X3, Y: Y3, Z: Z3 };
+}
+
+function p256AddMixed(P, x2, y2) {
+  if (!P || P.inf) {
+    return { inf: false, X: x2.slice(), Y: y2.slice(), Z: P256_ONE.slice() };
+  }
+  const X1 = P.X;
+  const Y1 = P.Y;
+  const Z1 = P.Z;
+  const Z1Z1 = p256Sqr(Z1);
+  const U2 = p256Mul(x2, Z1Z1);
+  const S2 = p256Mul(y2, p256Mul(Z1, Z1Z1));
+  const H = p256Sub(U2, X1);
+  const R = p256Sub(S2, Y1);
+  if (p256IsZero(H)) {
+    if (p256IsZero(R)) return p256Double(P);
+    return { inf: true, X: P256_ZERO, Y: P256_ZERO, Z: P256_ZERO };
+  }
+  const HH = p256Sqr(H);
+  const HH2 = p256Add(HH, HH);
+  const I = p256Add(HH2, HH2);
+  const J = p256Mul(H, I);
+  const R2 = p256Add(R, R);
+  const V = p256Mul(X1, I);
+  const X3 = p256Sub(p256Sub(p256Sqr(R2), J), p256Add(V, V));
+  const YJ = p256Mul(Y1, J);
+  const Y3 = p256Sub(p256Mul(R2, p256Sub(V, X3)), p256Add(YJ, YJ));
+  const ZH = p256Add(Z1, H);
+  const Z3 = p256Sub(p256Sub(p256Sqr(ZH), Z1Z1), HH);
+  return { inf: false, X: X3, Y: Y3, Z: Z3 };
+}
+
+function p256ScalarMult(k, Gx, Gy) {
+  let R = { inf: true, X: P256_ZERO, Y: P256_ZERO, Z: P256_ZERO };
+  for (let i = 255; i >= 0; i--) {
+    if (!R.inf) R = p256Double(R);
+    if ((k[i >> 4] >> (i & 15)) & 1) R = p256AddMixed(R, Gx, Gy);
+  }
+  return R;
+}
+
+function p256ToAffine(P) {
+  const zi = p256Inv(P.Z);
+  const zi2 = p256Sqr(zi);
+  const x = p256Mul(P.X, zi2);
+  const y = p256Mul(P.Y, p256Mul(zi2, zi));
+  return { x: x, y: y };
+}
+
+function p256ShiftRight1(a) {
+  const out = p256Zeros(a.length);
+  let carry = 0;
+  for (let i = a.length - 1; i >= 0; i--) {
+    const v = a[i] | 0;
+    out[i] = (v >> 1) | (carry << 15);
+    carry = v & 1;
+  }
+  return out;
+}
+
+function p256ScalarFromBytes(arr) {
+  let s = p256FromBytes(arr);
+  if (p256Cmp(s, P256_N) >= 0) s = p256SubRaw(s, P256_N).slice(0, 16);
+  return s;
+}
+
+function p256ScalarAdd(a, b) {
+  let s = p256AddRaw(a, b).slice(0, 17);
+  while (s.length < 17) s.push(0);
+  if (p256Cmp(s, P256_N) >= 0) s = p256SubRaw(s, P256_N).slice(0, 17);
+  while (s.length < 16) s.push(0);
+  return s.slice(0, 16);
+}
+
+function p256ScalarSub(a, b) {
+  let d;
+  if (p256Cmp(a, b) >= 0) {
+    d = p256SubRaw(a, b);
+  } else {
+    d = p256SubRaw(p256AddRaw(a, P256_N).slice(0, 17), b);
+  }
+  while (d.length < 16) d.push(0);
+  return d.slice(0, 16);
+}
+
+function p256ScalarMul(a, b) {
+  let r = p256Zeros(16);
+  for (let i = 255; i >= 0; i--) {
+    r = p256ScalarAdd(r, r);
+    if ((b[i >> 4] >> (i & 15)) & 1) r = p256ScalarAdd(r, a);
+  }
+  return r;
+}
+
+function p256ScalarInv(a) {
+  let u = a.slice(0, 16);
+  let v = P256_N.slice();
+  let x1 = p256Zeros(17);
+  let x2 = p256Zeros(17);
+  x1[0] = 1;
+  const isOne = (t) => {
+    for (let i = 1; i < 16; i++) if (t[i]) return false;
+    return t[0] === 1;
+  };
+  while (!isOne(u) && !isOne(v)) {
+    while ((u[0] & 1) === 0) {
+      u = p256ShiftRight1(u).slice(0, 16);
+      if (x1[0] & 1) x1 = p256ShiftRight1(p256AddRaw(x1, P256_N)).slice(0, 17);
+      else x1 = p256ShiftRight1(x1).slice(0, 17);
+    }
+    while ((v[0] & 1) === 0) {
+      v = p256ShiftRight1(v).slice(0, 16);
+      if (x2[0] & 1) x2 = p256ShiftRight1(p256AddRaw(x2, P256_N)).slice(0, 17);
+      else x2 = p256ShiftRight1(x2).slice(0, 17);
+    }
+    if (p256Cmp(u, v) >= 0) {
+      u = p256SubRaw(u, v).slice(0, 16);
+      x1 = p256ScalarSub(x1.slice(0, 16), x2.slice(0, 16));
+      x1.push(0);
+    } else {
+      v = p256SubRaw(v, u).slice(0, 16);
+      x2 = p256ScalarSub(x2.slice(0, 16), x1.slice(0, 16));
+      x2.push(0);
+    }
+  }
+  return (isOne(u) ? x1 : x2).slice(0, 16);
+}
+
+function p256RandomBytes(n) {
+  const out = p256Zeros(n);
+  try {
+    if (
+      typeof crypto !== "undefined" &&
+      crypto &&
+      typeof crypto.getRandomValues === "function"
+    ) {
+      const buf = new Uint8Array(n);
+      crypto.getRandomValues(buf);
+      for (let i = 0; i < n; i++) out[i] = buf[i] & 255;
+      return out;
+    }
+  } catch (_) {}
+  for (let i = 0; i < n; i++) out[i] = Math.floor(Math.random() * 256) & 255;
+  return out;
+}
+
+function p256RandomScalar() {
+  for (let tries = 0; tries < 32; tries++) {
+    const s = p256ScalarFromBytes(p256RandomBytes(32));
+    if (!p256IsZero(s)) return s;
+  }
+  const fallback = p256Zeros(16);
+  fallback[0] = 1;
+  return fallback;
+}
+
+function p256KeyPair() {
+  for (let tries = 0; tries < 32; tries++) {
+    const d = p256RandomScalar();
+    const Q = p256ScalarMult(d, P256_GX, P256_GY);
+    if (!Q || Q.inf) continue;
+    const aff = p256ToAffine(Q);
+    return {
+      d: d,
+      jwk: {
+        kty: "EC",
+        crv: "P-256",
+        x: p256B64uBytes(p256ToBytes(aff.x)),
+        y: p256B64uBytes(p256ToBytes(aff.y)),
+      },
+    };
+  }
+  return null;
+}
+
+function p256Sign(key, hashHex) {
+  const e = p256ScalarFromBytes(p256BytesHex(hashHex));
+  for (let tries = 0; tries < 32; tries++) {
+    const k = p256RandomScalar();
+    const R = p256ScalarMult(k, P256_GX, P256_GY);
+    if (!R || R.inf) continue;
+    const aff = p256ToAffine(R);
+    const r = p256ScalarFromBytes(p256ToBytes(aff.x));
+    if (p256IsZero(r)) continue;
+    const rd = p256ScalarMul(r, key.d);
+    const sum = p256ScalarAdd(e, rd);
+    const ki = p256ScalarInv(k);
+    let s = p256ScalarMul(ki, sum);
+    if (p256IsZero(s)) continue;
+    if (p256Cmp(s, P256_NHALF) > 0) {
+      s = p256SubRaw(P256_N, s).slice(0, 16);
+    }
+    const sig = p256ToBytes(r).concat(p256ToBytes(s));
+    return p256B64uBytes(sig);
+  }
+  return null;
+}
 
 export default class extends Extension {
   constructor() {
     super();
     this._lastResolveError = "";
     this._sw = this._sw || {};
+    this._byseKey = null;
+    this._byseAttest = null;
   }
 
-  clean(s) {
-    return String(s || "")
-      .replace(/<[^>]+>/g, " ")
-      .replace(/&nbsp;/gi, " ")
-      .replace(/&amp;/gi, "&")
-      .replace(/&quot;/gi, '"')
-      .replace(/&#0?39;|&apos;/gi, "'")
-      .replace(/&lt;/gi, "<")
-      .replace(/&gt;/gi, ">")
-      .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(parseInt(n, 10)))
-      .replace(/&#x([0-9a-f]+);/gi, (_, n) =>
-        String.fromCharCode(parseInt(n, 16))
-      )
-      .replace(/\s+/g, " ")
-      .trim();
-  }
-
-  reqHeaders(url, referer) {
-    return {
-      "Miru-Url": url,
-      "User-Agent": UA,
-      "Referer": referer || SITE + "/",
-      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      "Accept-Language": "es-MX,es;q=0.9,en;q=0.8",
-    };
-  }
-
-  async get(url, referer) {
-    try {
-      return await this.request("", {
-        headers: this.reqHeaders(url, referer),
-      });
-    } catch (_) {
-      return "";
+  // ------------------------------------------------ lector SSR (SvelteKit)
+  svSkipWs(s, i) {
+    while (i < s.length) {
+      const c = s.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 10 || c === 13) i++;
+      else break;
     }
+    return i;
   }
 
-  metaContent(html, name) {
-    const s = String(html || "");
-    const r1 = new RegExp(
-      '<meta[^>]+(?:name|property)=["\']' +
-        name +
-        '["\'][^>]*content=["\']([^"\']*)["\']',
-      "i"
-    );
-    const r2 = new RegExp(
-      '<meta[^>]+content=["\']([^"\']*)["\'][^>]*(?:name|property)=["\']' +
-        name +
-        '["\']',
-      "i"
-    );
-    const m = s.match(r1) || s.match(r2);
-    return m ? m[1] : "";
-  }
-
-  // ------------------------------------------------------------------ listas
-  async latest(page) {
-    try {
-      const p = Math.max(1, parseInt(page, 10) || 1);
-      const html = await this.get(SITE + "/directorio?p=" + p, SITE + "/");
-      return this.parseDirectory(html);
-    } catch (_) {
-      return [];
-    }
-  }
-
-  parseDirectory(html) {
-    if (!html || typeof html !== "string") return [];
-    const data = this.jsonVar(html, "animes");
-    if (!data || !Array.isArray(data.data)) return [];
-    const out = [];
-    const seen = {};
-    for (const it of data.data) {
-      if (!it) continue;
-      const url = this.norm(it.url || (it.slug ? SITE + "/" + it.slug + "/" : ""));
-      if (!url || seen[url]) continue;
-      seen[url] = 1;
-      const title = this.clean(it.title || "");
-      if (!title) continue;
-      out.push({
-        title: title,
-        url: url,
-        cover: it.image || "",
-        desc: this.clean(it.synopsis || ""),
-      });
-    }
-    return out;
-  }
-
-  async search(kw, page) {
-    try {
-      const text = String(kw || "").trim();
-      if (!text) return this.latest(page);
-      const p = Math.max(1, parseInt(page, 10) || 1);
-      // La busqueda de JKAnime no pagina: siempre devuelve los mismos
-      // resultados. Las paginas siguientes se dejan vacias para no duplicar.
-      if (p > 1) return [];
-      const url = SITE + "/buscar?q=" + encodeURIComponent(text);
-      const html = await this.get(url, SITE + "/");
-      return this.parseSearchCards(html);
-    } catch (_) {
-      return [];
-    }
-  }
-
-  parseSearchCards(html) {
-    if (!html || typeof html !== "string") return [];
-    const out = [];
-    const seen = {};
-    const parts = html.split(
-      /<div[^>]*class=["'][^"']*\banime__item\b[^"']*["'][^>]*>/i
-    );
-    for (let i = 1; i < parts.length; i++) {
-      const seg = parts[i].slice(0, 4000);
-      const href = seg.match(/<a\b[^>]*href=["']([^"']+)["']/i);
-      if (!href) continue;
-      const url = this.norm(href[1]);
-      if (!url || seen[url]) continue;
-      if (!/^https?:\/\/jkanime\.net\//i.test(url)) continue;
-      if (/\/(?:buscar|directorio|idioma|genero|horario|top)\//i.test(url))
-        continue;
-      const tm =
-        seg.match(/<h5[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i) ||
-        seg.match(/alt=["']([^"']+)["']/i);
-      const title = tm ? this.clean(tm[1]) : "";
-      if (!title) continue;
-      const im =
-        seg.match(/data-setbg=["']([^"']+)["']/i) ||
-        seg.match(/background-image:\s*url\(["']?([^"')]+)["']?\)/i) ||
-        seg.match(/<img[^>]*\bsrc=["']([^"']+)["']/i);
-      seen[url] = 1;
-      out.push({
-        title: title,
-        url: url,
-        cover: im ? this.fix(im[1]) : "",
-      });
-    }
-    return out;
-  }
-
-  async createFilter() {
-    return [];
-  }
-
-  jsonVar(html, name) {
-    const src = String(html || "");
-    const re = new RegExp("var\\s+" + name + "\\s*=\\s*");
-    const m = re.exec(src);
-    if (!m) return null;
-    const i = m.index + m[0].length;
-    const open = src.charAt(i);
-    if (open !== "{" && open !== "[") return null;
-    const close = open === "{" ? "}" : "]";
-    let depth = 0;
-    let inStr = false;
-    let esc = false;
-    for (let j = i; j < src.length; j++) {
-      const ch = src.charAt(j);
-      if (inStr) {
-        if (esc) esc = false;
-        else if (ch === "\\") esc = true;
-        else if (ch === '"') inStr = false;
+  svString(s, i) {
+    const q = s.charAt(i);
+    let out = "";
+    i++;
+    while (i < s.length) {
+      const ch = s.charAt(i++);
+      if (ch === q) break;
+      if (ch !== "\\") {
+        out += ch;
         continue;
       }
-      if (ch === '"') {
-        inStr = true;
+      if (i >= s.length) break;
+      const e = s.charAt(i++);
+      if (e === "n") out += "\n";
+      else if (e === "r") out += "\r";
+      else if (e === "t") out += "\t";
+      else if (e === "b") out += "\b";
+      else if (e === "f") out += "\f";
+      else if (e === "v") out += "\v";
+      else if (e === "0") out += "\0";
+      else if (e === "x") {
+        const n = parseInt(s.substr(i, 2), 16);
+        out += String.fromCharCode(isNaN(n) ? 0 : n);
+        i += 2;
+      } else if (e === "u") {
+        if (s.charAt(i) === "{") {
+          const j = s.indexOf("}", i);
+          if (j > i) {
+            const cp = parseInt(s.slice(i + 1, j), 16);
+            out += String.fromCodePoint(isNaN(cp) ? 0 : cp);
+            i = j + 1;
+          }
+        } else {
+          const cp = parseInt(s.substr(i, 4), 16);
+          i += 4;
+          out += String.fromCharCode(isNaN(cp) ? 0 : cp);
+        }
+      } else if (e === "\n") {
+        // continuacion de linea
+      } else {
+        out += e;
+      }
+    }
+    return { value: out, end: i };
+  }
+
+  svSkipBalanced(s, i, open, close) {
+    let depth = 0;
+    while (i < s.length) {
+      const ch = s.charAt(i);
+      if (ch === '"' || ch === "'" || ch === "`") {
+        i = this.svString(s, i).end;
         continue;
       }
       if (ch === open) depth++;
       else if (ch === close) {
         depth--;
-        if (depth === 0) {
-          try {
-            return JSON.parse(src.slice(i, j + 1));
-          } catch (_) {
-            return null;
-          }
-        }
+        if (depth === 0) return i + 1;
       }
+      i++;
     }
+    return i;
+  }
+
+  svExprEnd(s, i) {
+    let depth = 0;
+    while (i < s.length) {
+      const ch = s.charAt(i);
+      if (ch === '"' || ch === "'" || ch === "`") {
+        i = this.svString(s, i).end;
+        continue;
+      }
+      if (ch === "(" || ch === "[" || ch === "{") {
+        depth++;
+        i++;
+        continue;
+      }
+      if (ch === ")" || ch === "]" || ch === "}") {
+        if (depth === 0) return i;
+        depth--;
+        i++;
+        continue;
+      }
+      if (ch === "," || ch === ";") {
+        if (depth === 0) return i;
+        i++;
+        continue;
+      }
+      i++;
+    }
+    return i;
+  }
+
+  svNumber(s, i) {
+    const m = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(s.slice(i));
+    if (!m) return { value: 0, end: i };
+    return { value: Number(m[0]), end: i + m[0].length };
+  }
+
+  svArray(s, i) {
+    const out = [];
+    i++;
+    let guard = 0;
+    while (i < s.length && guard++ < 500000) {
+      i = this.svSkipWs(s, i);
+      if (s.charAt(i) === "]") return { value: out, end: i + 1 };
+      if (s.charAt(i) === ",") {
+        i++;
+        continue;
+      }
+      const r = this.svValue(s, i);
+      if (r.end <= i) {
+        i++;
+        continue;
+      }
+      out.push(r.value);
+      i = r.end;
+      i = this.svSkipWs(s, i);
+      if (s.charAt(i) === ",") {
+        i++;
+        continue;
+      }
+      if (s.charAt(i) === "]") return { value: out, end: i + 1 };
+      const end = this.svExprEnd(s, i);
+      if (end === i) i++;
+      else i = end;
+      if (s.charAt(i) === ",") i++;
+    }
+    return { value: out, end: i };
+  }
+
+  svObject(s, i) {
+    const out = {};
+    i++;
+    let guard = 0;
+    while (i < s.length && guard++ < 500000) {
+      i = this.svSkipWs(s, i);
+      const c0 = s.charAt(i);
+      if (c0 === "}") return { value: out, end: i + 1 };
+      if (c0 === ",") {
+        i++;
+        continue;
+      }
+      let key = null;
+      if (c0 === '"' || c0 === "'" || c0 === "`") {
+        const r = this.svString(s, i);
+        key = r.value;
+        i = r.end;
+      } else if (c0 === "[") {
+        i = this.svSkipBalanced(s, i, "[", "]");
+      } else {
+        const m = /^[A-Za-z0-9_$\-]+/.exec(s.slice(i));
+        if (!m) {
+          const end = this.svExprEnd(s, i);
+          if (end === i) i++;
+          else i = end;
+          if (s.charAt(i) === ",") i++;
+          continue;
+        }
+        key = m[0];
+        i += m[0].length;
+      }
+      i = this.svSkipWs(s, i);
+      if (s.charAt(i) !== ":") {
+        const end = this.svExprEnd(s, i);
+        if (end === i) i++;
+        else i = end;
+        if (s.charAt(i) === ",") i++;
+        continue;
+      }
+      i++;
+      const r = this.svValue(s, i);
+      i = r.end;
+      if (key !== null) out[key] = r.value;
+      i = this.svSkipWs(s, i);
+      if (s.charAt(i) === ",") {
+        i++;
+        continue;
+      }
+      if (s.charAt(i) === "}") return { value: out, end: i + 1 };
+      const end = this.svExprEnd(s, i);
+      if (end === i) i++;
+      else i = end;
+      if (s.charAt(i) === ",") i++;
+    }
+    return { value: out, end: i };
+  }
+
+  svValue(s, i) {
+    i = this.svSkipWs(s, i);
+    const ch = s.charAt(i);
+    if (ch === "{") return this.svObject(s, i);
+    if (ch === "[") return this.svArray(s, i);
+    if (ch === '"' || ch === "'" || ch === "`") return this.svString(s, i);
+    if (ch === "-" || ch === "+" || ch === "." || (ch >= "0" && ch <= "9"))
+      return this.svNumber(s, i);
+    if (/[A-Za-z_$]/.test(ch)) {
+      const m = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(s.slice(i));
+      const w = m[0];
+      const j = i + w.length;
+      if (w === "true") return { value: true, end: j };
+      if (w === "false") return { value: false, end: j };
+      if (w === "null") return { value: null, end: j };
+      if (w === "undefined") return { value: undefined, end: j };
+      if (w === "void") {
+        const n = this.svSkipWs(s, j);
+        const num = this.svNumber(s, n);
+        return { value: undefined, end: num.end };
+      }
+      if (w === "function") {
+        let k = this.svSkipWs(s, j);
+        if (s.charAt(k) === "(") k = this.svSkipBalanced(s, k, "(", ")");
+        k = this.svSkipWs(s, k);
+        if (s.charAt(k) === "{") k = this.svSkipBalanced(s, k, "{", "}");
+        k = this.svSkipWs(s, k);
+        if (s.charAt(k) === "(") k = this.svSkipBalanced(s, k, "(", ")");
+        return { value: undefined, end: k };
+      }
+      return { value: null, end: this.svExprEnd(s, j) };
+    }
+    return { value: null, end: this.svExprEnd(s, i) };
+  }
+
+  ssrData(html, marker, rootKey) {
+    try {
+      const src = String(html || "");
+      const ks = src.indexOf("kit.start(");
+      if (ks < 0) return null;
+      let from = ks;
+      for (let tries = 0; tries < 8; tries++) {
+        const mi = src.indexOf(marker, from);
+        if (mi < 0) return null;
+        let start = src.lastIndexOf("data:{", mi);
+        while (start >= ks) {
+          try {
+            const r = this.svValue(src, start + 5);
+            const v = r && r.value;
+            if (
+              v &&
+              typeof v === "object" &&
+              (!rootKey ||
+                Object.prototype.hasOwnProperty.call(v, rootKey))
+            ) {
+              return v;
+            }
+          } catch (_) {}
+          const prev = src.lastIndexOf("data:{", start - 1);
+          if (prev < ks) break;
+          start = prev;
+        }
+        from = mi + marker.length;
+      }
+    } catch (_) {}
     return null;
   }
 
+  // ------------------------------------------------------------------ listas
+  itemFrom(r) {
+    if (!r) return null;
+    const slug = String(r.slug || "").trim();
+    const title = this.clean(r.title || "");
+    if (!slug || !title) return null;
+    const id = r.id !== undefined && r.id !== null ? String(r.id) : "";
+    return {
+      title: title,
+      url: SITE + "/media/" + slug,
+      cover: id ? CDN + "/covers/" + encodeURIComponent(id) + ".jpg" : "",
+      desc: this.clean(r.synopsis || ""),
+    };
+  }
+
+  parseCatalog(html) {
+    if (!html || typeof html !== "string") return [];
+    const data = this.ssrData(html, "results:[", "results");
+    const list = data && Array.isArray(data.results) ? data.results : [];
+    const out = [];
+    const seen = {};
+    for (const r of list) {
+      const it = this.itemFrom(r);
+      if (!it || seen[it.url]) continue;
+      seen[it.url] = 1;
+      out.push(it);
+    }
+    return out;
+  }
+
+  async latest(page) {
+    try {
+      const p = Math.max(1, parseInt(page, 10) || 1);
+      const html = await this.get(SITE + "/catalogo?page=" + p, SITE_URL);
+      return this.parseCatalog(html);
+    } catch (_) {
+      return [];
+    }
+  }
+
+  async search(kw, page) {
+    try {
+      const text = String(kw || "").trim();
+      const p = Math.max(1, parseInt(page, 10) || 1);
+      if (!text) return this.latest(p);
+      const url =
+        SITE +
+        "/catalogo?search=" +
+        encodeURIComponent(text) +
+        "&page=" +
+        p;
+      const html = await this.get(url, SITE_URL);
+      return this.parseCatalog(html);
+    } catch (_) {
+      return [];
+    }
+  }
+
+  async createFilter() {
+    return {};
+  }
+
   // ------------------------------------------------------------------ detalle
+  slugFromUrl(u) {
+    const s = String(u || "").split("#")[0].split("?")[0];
+    const m = s.match(/\/media\/([^\/]+)/i);
+    if (m) {
+      try {
+        return decodeURIComponent(m[1]);
+      } catch (_) {
+        return m[1];
+      }
+    }
+    const tail = s.replace(/\/+$/, "").split("/").pop() || "";
+    return tail;
+  }
+
   async detail(url) {
     const full = this.norm(String(url || "").trim()).split("#")[0];
     if (!full) throw new Error("URL vacia");
-    const html = await this.get(full, SITE + "/");
-    if (!html || typeof html !== "string") {
+    const slug = this.slugFromUrl(full);
+    let html = "";
+    try {
+      html = await this.get(full, SITE_URL);
+    } catch (_) {
+      html = "";
+    }
+    const data =
+      html && typeof html === "string"
+        ? this.ssrData(html, "media:{", "media")
+        : null;
+    const m = data && data.media;
+    if (!m) {
       return {
         title: "Anime Premium",
         cover: "",
@@ -281,351 +918,168 @@ export default class extends Extension {
         episodes: [],
       };
     }
-    const info = this.animeInfo(html);
-    const langList = this.parseLanguagesDetail(html);
-    const animeId = this.animeId(html);
-    let eps = [];
-    if (animeId) {
-      eps = await this.loadEpisodes(full, html, animeId);
-    }
-    if (!eps.length) {
-      // Anime sin episodios publicados (p. ej. temporadas proximas) o ficha
-      // que el sitio entrega vacia: no inventar un enlace roto a la ficha.
-      return {
-        title: info.title || "Anime Premium",
-        cover: info.cover || "",
-        desc: info.desc || "",
-        episodes: [],
-      };
-    }
-
-    if (langList.length > 1) {
-      const groups = langList.map((l) => ({
-        title: l.label,
-        urls: eps.map((e) => ({
-          name: e.name,
-          url: e.url + "#lang=" + encodeURIComponent(l.slug || l.label),
-        })),
-      }));
-      return {
-        title: info.title || "Anime Premium",
-        cover: info.cover || "",
-        desc: info.desc || "",
-        episodes: groups,
-      };
-    }
-
-    return {
-      title: info.title || "Anime Premium",
-      cover: info.cover || "",
-      desc: info.desc || "",
-      episodes: [
-        {
-          title: langList.length ? langList[0].label : "Episodios",
-          urls: eps,
-        },
-      ],
+    const id = m.id !== undefined && m.id !== null ? String(m.id) : "";
+    const title = this.clean(m.title || "Anime Premium");
+    const out = {
+      title: title,
+      cover: id ? CDN + "/covers/" + encodeURIComponent(id) + ".jpg" : "",
+      desc: this.clean(m.synopsis || ""),
+      episodes: [],
     };
-  }
-
-  animeInfo(html) {
-    const s = String(html || "");
-    let title = "";
-    const infoBlock = s.match(/class=["'][^"']*anime_info[^"']*["'][\s\S]{0,2500}/i);
-    if (infoBlock) {
-      const h3 = infoBlock[0].match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
-      if (h3) title = this.clean(h3[1]);
-    }
-    if (!title) {
-      const og = this.metaContent(s, "og:title");
-      title = this.clean(og)
-        .replace(/\s*-\s*anime\b[\s\S]*$/i, "")
-        .replace(/\s+online\s+JkAnime.*$/i, "")
-        .trim();
-    }
-    let cover = this.metaContent(s, "og:image");
-    if (!cover) {
-      const im = s.match(
-        /data-animepic=["']([^"']+)["']|<img[^>]*\bsrc=["'](https?:\/\/cdn\.jkdesa\.com[^"']+)["']/i
-      );
-      cover = im ? im[1] || im[2] : "";
-    }
-    let desc = "";
-    if (infoBlock) {
-      const p = infoBlock[0].match(/<p[^>]*>([\s\S]*?)<\/p>/i);
-      if (p) desc = this.clean(p[1]);
-    }
-    if (!desc) desc = this.clean(this.metaContent(s, "description"));
-    return { title: title, cover: this.fix(cover), desc: desc };
-  }
-
-  animeId(html) {
-    const s = String(html || "");
-    const m =
-      s.match(
-        /id=["']guardar-anime["'][^>]*data-anime=["'](\d+)["']/i
-      ) ||
-      s.match(
-        /data-anime=["'](\d+)["'][^>]*id=["']guardar-anime["']/i
-      ) ||
-      s.match(/data-anime=["'](\d+)["']/i);
-    return m ? m[1] : "";
-  }
-
-  parseLanguagesDetail(html) {
-    const out = [];
-    const m = String(html || "").match(
-      /<span>\s*Idiomas\s*:\s*<\/span>([\s\S]*?)<\/li>/i
-    );
-    if (m) {
-      const re = /<a\b[^>]*href=["']([^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi;
-      let a;
-      while ((a = re.exec(m[1])) !== null) {
-        const href = a[1];
-        const slug = (href.match(/\/idioma\/([^\/"']+)/i) || [])[1] || "";
-        const raw = this.clean(a[2]);
-        const label = this.langLabelFromSlug(slug, raw);
-        if (label && !out.some((x) => x.label === label)) {
-          out.push({ label: label, slug: slug || label.toLowerCase() });
-        }
+    const genres = [];
+    if (Array.isArray(m.genres)) {
+      for (const g of m.genres) {
+        const name = this.clean((g && g.name) || "");
+        if (name && genres.indexOf(name) === -1) genres.push(name);
       }
     }
-    if (!out.length) {
-      out.push({ label: "Japonés sub. español", slug: "japones" });
+    if (genres.length) out.genres = genres;
+    const score = Number(m.score);
+    if (!isNaN(score) && score > 0) out.rating = score;
+    if (m.startDate) {
+      const start = String(m.startDate);
+      const y = parseInt(start.slice(0, 4), 10);
+      if (y > 1900) out.year = y;
+      if (/^\d{4}-\d{2}-\d{2}/.test(start)) out.releaseDate = start.slice(0, 10);
     }
-    return out;
-  }
-
-  langLabelFromSlug(slug, raw) {
-    const s = (String(slug || "") + " " + String(raw || "")).toLowerCase();
-    if (s.indexOf("latino") !== -1) return "Español latino";
-    if (s.indexOf("castellano") !== -1) return "Español castellano";
-    if (s.indexOf("japon") !== -1 || /\bsub\b/.test(s))
-      return "Japonés sub. español";
-    return this.clean(raw) || "Japonés sub. español";
-  }
-
-  normalizeLangLabel(text) {
-    const raw = this.clean(text);
-    const s = raw.toLowerCase();
-    if (s.indexOf("latino") !== -1) return "Español latino";
-    if (s.indexOf("castellano") !== -1) return "Español castellano";
-    if (s.indexOf("japon") !== -1 || /\bsub\b/.test(s))
-      return "Japonés sub. español";
-    return raw;
-  }
-
-  async episodesPage(animeId, page, token, referer) {
-    const url = SITE + "/ajax/episodes/" + animeId + "/" + page;
-    let res = "";
-    try {
-      res = await this.request("", {
-        method: "post",
-        data: "_token=" + encodeURIComponent(token || ""),
-        headers: Object.assign(this.reqHeaders(url, referer), {
-          "Accept": "application/json, text/plain, */*",
-          "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-          "X-Requested-With": "XMLHttpRequest",
-          "Origin": SITE,
-        }),
-      });
-    } catch (_) {
-      return null;
-    }
-    if (typeof res === "string") {
-      try {
-        return JSON.parse(res);
-      } catch (_) {
-        return null;
-      }
-    }
-    return res;
-  }
-
-  episodeBase(pageUrl) {
-    return String(pageUrl || "")
-      .split("#")[0]
-      .split("?")[0]
-      .replace(/\/+$/, "");
-  }
-
-  // Respaldo cuando la API de episodios falla (sesion caducada/CSRF): usa el
-  // ultimo episodio visible y el contador de la ficha para construir 1..N.
-  fallbackEpisodes(html, pageUrl) {
-    const s = String(html || "");
-    const base = this.episodeBase(pageUrl);
-    if (!base) return [];
-    const byNum = {};
-    let max = 0;
-    const lastHref =
-      (s.match(/id=["']uep["'][^>]*href=["']([^"']+)["']/i) ||
-        s.match(/href=["']([^"']+)["'][^>]*id=["']uep["']/i) || [])[1] || "";
-    if (lastHref) {
-      const m = lastHref.match(/\/(\d+(?:\.\d+)?)\/?$/);
-      if (m) max = Math.max(max, parseFloat(m[1]) || 0);
-    }
-    const countMatch = s.match(/Episodios:\s*<\/span>\s*(\d+)/i);
-    if (countMatch) max = Math.max(max, parseInt(countMatch[1], 10) || 0);
-    const legacy = this.jsonVar(s, "episodes");
-    if (Array.isArray(legacy)) {
-      for (const it of legacy) {
-        const num = Array.isArray(it)
-          ? it[0]
-          : it && (it.number !== undefined ? it.number : it.episode);
-        const href = Array.isArray(it)
-          ? it[2] || it[1]
-          : (it && (it.url || it.link)) || "";
-        const n = String(num === undefined || num === null ? "" : num)
-          .replace(/^0+(?=\d)/, "")
-          .trim();
-        if (!n) continue;
-        const url = /^https?:\/\//i.test(String(href))
-          ? this.fix(String(href))
-          : base + "/" + encodeURIComponent(n) + "/";
-        byNum[n] = { name: "Episodio " + n, url: url };
-        const v = parseFloat(n);
-        if (v > max) max = v;
-      }
-    }
-    for (let i = 1; i <= max; i++) {
-      const k = String(i);
-      if (!byNum[k]) {
-        byNum[k] = {
-          name: "Episodio " + k,
-          url: base + "/" + i + "/",
-        };
-      }
-    }
-    return Object.keys(byNum)
-      .sort((a, b) => (parseFloat(a) || 0) - (parseFloat(b) || 0))
-      .map((k) => byNum[k]);
-  }
-
-  async loadEpisodes(pageUrl, html, animeId) {
-    const baseUrl = this.episodeBase(pageUrl);
-    if (!baseUrl) return [];
-    let token =
-      (String(html).match(
-        /<meta[^>]*name=["']csrf-token["'][^>]*content=["']([^"']+)/i
-      ) || [])[1] || "";
-    let first = await this.episodesPage(animeId, 1, token, pageUrl);
-    if (!first || typeof first !== "object") {
-      // La sesion puede haber caducado: renovar la ficha (y su cookie) y
-      // reintentar una vez antes de usar el respaldo por ultimo episodio.
-      try {
-        const retryHtml = await this.get(pageUrl, SITE + "/");
-        if (retryHtml) {
-          token =
-            (String(retryHtml).match(
-              /<meta[^>]*name=["']csrf-token["'][^>]*content=["']([^"']+)/i
-            ) || [])[1] || token;
-          html = retryHtml;
-        }
-      } catch (_) {}
-      first = await this.episodesPage(animeId, 1, token, pageUrl);
-    }
-    if (!first || typeof first !== "object") {
-      return this.fallbackEpisodes(html, pageUrl);
-    }
-    const data = Array.isArray(first.data) ? first.data : [];
-    const total = parseInt(first.total, 10) || data.length;
-    const lastPage = parseInt(first.last_page, 10) || 1;
-    const byNum = {};
-    const add = (it) => {
-      if (!it) return;
-      const raw =
-        it.number !== undefined && it.number !== null
-          ? String(it.number).trim()
-          : "";
-      if (!raw) return;
-      const n = raw.replace(/^0+(?=\d)/, "");
-      if (!byNum[n]) {
-        byNum[n] = {
-          name: "Episodio " + n,
-          url: baseUrl + "/" + encodeURIComponent(n) + "/",
-        };
-      }
-    };
-    for (const it of data) add(it);
-    let maxNum = 0;
-    for (const k of Object.keys(byNum)) {
-      const n = parseInt(k, 10) || 0;
-      if (n > maxNum) maxNum = n;
-    }
-
-    if (lastPage > 1) {
-      if (lastPage <= 4) {
-        const ps = [];
-        for (let p = 2; p <= lastPage; p++) {
-          ps.push(this.episodesPage(animeId, p, token, pageUrl));
-        }
-        const rest = await Promise.all(
-          ps.map((p) => p.catch(() => null))
-        );
-        for (const r of rest) {
-          if (r && Array.isArray(r.data)) for (const it of r.data) add(it);
-        }
-      } else {
-        // Series largas: solo se pide la ultima pagina para conocer el
-        // numero maximo y se generan los episodios 1..N sin 70 peticiones.
-        const last = await this.episodesPage(animeId, lastPage, token, pageUrl);
-        if (last && Array.isArray(last.data)) {
-          for (const it of last.data) {
-            add(it);
-            const n = parseInt(String(it.number), 10) || 0;
-            if (n > maxNum) maxNum = n;
-          }
-        }
-        const count = Math.max(total, maxNum);
-        for (let i = 1; i <= count; i++) {
-          const k = String(i);
-          if (!byNum[k]) {
-            byNum[k] = {
-              name: "Episodio " + i,
-              url: baseUrl + "/" + i + "/",
-            };
+    const catName = this.clean((m.category && m.category.name) || "");
+    if (catName) out.kind = catName;
+    const aka = m.aka && typeof m.aka === "object" ? m.aka : null;
+    if (aka) {
+      let orig = aka["ja-jp"] || aka.ja || aka.jp || "";
+      if (!orig) {
+        for (const k of Object.keys(aka)) {
+          if (aka[k]) {
+            orig = aka[k];
+            break;
           }
         }
       }
+      if (orig) out.originalTitle = this.clean(String(orig));
     }
-
-    const nums = Object.keys(byNum).sort((a, b) => {
-      const na = parseFloat(a);
-      const nb = parseFloat(b);
+    const eps = [];
+    const seen = {};
+    const list = Array.isArray(m.episodes) ? m.episodes.slice() : [];
+    list.sort((a, b) => {
+      const na = Number(a && a.number);
+      const nb = Number(b && b.number);
       return (isNaN(na) ? 0 : na) - (isNaN(nb) ? 0 : nb);
     });
-    const out = nums.map((n) => byNum[n]);
-    if (!out.length) return this.fallbackEpisodes(html, pageUrl);
+    const base = SITE + "/media/" + (m.slug || slug);
+    for (const ep of list) {
+      if (!ep || ep.number === undefined || ep.number === null) continue;
+      const num = String(ep.number).replace(/^0+(?=\d)/, "").trim();
+      if (!num) continue;
+      const eurl = base + "/" + encodeURIComponent(num);
+      if (seen[eurl]) continue;
+      seen[eurl] = 1;
+      eps.push({ name: "Episodio " + num, url: eurl });
+    }
+    if (eps.length) out.episodes = [{ title: "Episodios", urls: eps }];
     return out;
   }
 
   // ------------------------------------------------------------------ watch
+  isDirectUrl(u) {
+    const s = String(u || "");
+    return /\.m3u8(\?|#|$)/i.test(s) || /\.mp4(\?|#|$)/i.test(s);
+  }
+
+  directResult(u, referer) {
+    const isHls = /\.m3u8(\?|#|$)/i.test(u);
+    return {
+      type: isHls ? "hls" : "mp4",
+      url: u,
+      headers: { "User-Agent": UA, "Referer": referer || SITE_URL },
+      subtitles: [],
+    };
+  }
+
+  isEmbedUrl(u) {
+    const s = String(u || "");
+    const m = s.match(/^https?:\/\/([^\/?#]+)([^?#]*)/i);
+    if (!m) return false;
+    const host = m[1].toLowerCase();
+    const path = m[2] || "";
+    if (host === "animeav1.com" || host.endsWith(".animeav1.com")) {
+      return !/^\/media\//i.test(path);
+    }
+    return true;
+  }
+
+  isVoe(name, url) {
+    const n = String(name || "").toLowerCase();
+    const u = String(url || "").toLowerCase();
+    if (n === "voe" || n.indexOf("voe") !== -1) return true;
+    const host = ((u.match(/^https?:\/\/([^\/?#]+)/i) || [])[1] || "")
+      .toLowerCase();
+    if (
+      host === "voe.sx" ||
+      host.endsWith(".voe.sx") ||
+      host.indexOf("voe-video") !== -1
+    ) {
+      return true;
+    }
+    return VOE_RE.test(u);
+  }
+
+  variantLabel(v) {
+    const s = String(v || "").trim();
+    if (!s) return "SUB";
+    return s;
+  }
+
+  priorityOf(name, url) {
+    const n = String(name || "").toLowerCase();
+    const u = String(url || "").toLowerCase();
+    if (n.indexOf("byse") !== -1 || BYSE_RE.test(u)) return 0;
+    if (n.indexOf("hls") !== -1 || /zilla-networks\.com/.test(u)) return 1;
+    if (n.indexOf("upnshare") !== -1 || /uns\.bio|turboembed\.com|turbovio\.com/.test(u))
+      return 2;
+    if (n.indexOf("mp4upload") !== -1 || /mp4upload\.com/.test(u)) return 3;
+    if (
+      n.indexOf("streamwish") !== -1 ||
+      n.indexOf("vsembed") !== -1 ||
+      /streamwish|streamwish|hgcloud|hglink|streamhg|awish|vsembed|playnixes|hglamioz|medixiru|hanerix|audinifer|vibuxer|hgplaycdn|niramirus/.test(
+        u
+      )
+    )
+      return 4;
+    return 5;
+  }
+
   async watch(url) {
     this._lastResolveError = "";
     const raw = this.norm(String(url || "").trim());
     if (!raw) return this.err("URL vacia");
-    const base = raw.split("#")[0];
-    const frag = (raw.match(/#(.*)$/) || [])[1] || "";
+    const hashIdx = raw.indexOf("#");
+    const frag = hashIdx >= 0 ? raw.slice(hashIdx + 1) : "";
+    // Solo se quita el fragmento cuando es un selector de idioma (#lang=...).
+    // Los embeds de UPNShare usan el hash como id (uns.bio/#3zq51b).
+    const base =
+      frag && /(?:^|&)lang=/i.test(frag) ? raw.slice(0, hashIdx) : raw;
     const wantLang = (frag.match(/(?:^|&)lang=([^&]+)/i) || [])[1] || "";
 
-    if (/\.m3u8(\?|#|$)/i.test(base) || /\.mp4(\?|#|$)/i.test(base)) {
-      return {
-        type: /\.m3u8/i.test(base) ? "hls" : "mp4",
-        url: base,
-        headers: { "User-Agent": UA },
-        subtitles: [],
-      };
+    if (this.isDirectUrl(base)) {
+      return this.directResult(base, SITE_URL);
     }
 
     if (this.isEmbedUrl(base)) {
-      const r = await this.resolveEmbed(base, SITE + "/");
-      if (this.ok(r)) return r;
+      const r = await this.limit(
+        this.resolveEmbed(base, SITE_URL),
+        RESOLVE_TIMEOUT_MS,
+        null
+      );
+      if (this.ok(r)) {
+        if (!r.subtitles) r.subtitles = [];
+        return r;
+      }
       return this.err(this._lastResolveError || "Servidor no resoluble");
     }
 
     let html = "";
     try {
-      html = await this.get(base, SITE + "/");
+      html = await this.get(base, SITE_URL);
     } catch (_) {
       html = "";
     }
@@ -665,6 +1119,7 @@ export default class extends Extension {
       if (this.ok(r)) {
         r.headers = Object.assign({}, r.headers || {}, extra, {
           "X-Primary-Server": s.label,
+          "X-Language": this.variantLabel(s.variant || data.selectedVariant),
         });
         if (!r.subtitles) r.subtitles = [];
         return r;
@@ -686,320 +1141,540 @@ export default class extends Extension {
     };
   }
 
-  isEmbedUrl(u) {
-    const s = String(u || "");
-    const host = ((s.match(/^https?:\/\/([^\/?#]+)/i) || [])[1] || "")
-      .toLowerCase();
-    if (!host) return false;
-    if (host === "jkanime.net" || host.endsWith(".jkanime.net")) {
-      return /\/jkplayer\//i.test(s);
-    }
-    return true;
-  }
-
   episodeData(html, pageUrl, wantLang) {
-    const s = String(html || "");
-    const langOptions = this.parseLangOptions(s);
-    let selected = langOptions[0] || {
-      id: "1",
-      label: "Japonés sub. español",
-    };
+    const data = this.ssrData(html, "media:{", "media") || {};
+    const ep = data.episode || {};
+    const embeds =
+      data.embeds && typeof data.embeds === "object" ? data.embeds : {};
+    const variants = [];
+    for (const k of Object.keys(embeds)) {
+      if (Array.isArray(embeds[k]) && embeds[k].length) variants.push(k);
+    }
+    const rank = (x) => (x === "SUB" ? 0 : x === "DUB" ? 1 : 2);
+    variants.sort((a, b) => rank(a) - rank(b) || String(a).localeCompare(String(b)));
+
+    let selected = "";
     if (wantLang) {
       const w = String(wantLang).toLowerCase();
-      const found = langOptions.find((o) => {
-        const l = String(o.label || "").toLowerCase();
-        if (w.indexOf("latino") !== -1) return l.indexOf("latino") !== -1;
-        if (w.indexOf("castellano") !== -1)
-          return l.indexOf("castellano") !== -1;
-        if (w.indexOf("japon") !== -1 || /\bsub\b/.test(w))
-          return l.indexOf("japon") !== -1 || /\bsub\b/.test(l);
-        return l.indexOf(w) !== -1 || String(o.id) === w;
+      const found = variants.find((v) => {
+        const l = String(v).toLowerCase();
+        if (
+          w.indexOf("dub") !== -1 ||
+          w.indexOf("latino") !== -1 ||
+          w.indexOf("castellano") !== -1
+        )
+          return l === "dub";
+        if (w.indexOf("sub") !== -1 || w.indexOf("japon") !== -1)
+          return l === "sub";
+        return l === w;
       });
       if (found) selected = found;
     }
-
-    const buttons = {};
-    const btnRe =
-      /<a\b([^>]*class=["'][^"']*\bbtn-show\b[^"']*["'][^>]*)>([\s\S]*?)<\/a>/gi;
-    let bm;
-    while ((bm = btnRe.exec(s)) !== null) {
-      const attrs = bm[1];
-      const idm = attrs.match(/\bdata-id=["'](\d+)["']/i);
-      if (!idm) continue;
-      const lan = attrs.match(/\blg_(\d+)\b/i);
-      const text = this.clean(bm[2]);
-      if (!buttons[idm[1]]) {
-        buttons[idm[1]] = {
-          name: text,
-          langId: lan ? lan[1] : selected.id,
-        };
-      }
+    if (!selected) {
+      selected =
+        variants.indexOf("SUB") !== -1 ? "SUB" : variants[0] || "SUB";
     }
-
-    const videos = {};
-    const vidRe =
-      /video\[(\d+)\]\s*=\s*['"]<iframe[^>]*\bsrc=["']([^"']+)["']/gi;
-    let vm;
-    while ((vm = vidRe.exec(s)) !== null) {
-      videos[vm[1]] = this.fix(vm[2]);
-    }
-
+    const multi = variants.length > 1;
     const out = [];
     const seen = {};
-    const add = (name, embed, langId) => {
+    const add = (variant, item) => {
+      if (!item) return;
+      const server = String(item.server || "").trim() || "Servidor";
+      let embed = this.fix(item.url || "");
       if (!embed) return;
-      const pri = this.priorityOf(name, embed);
-      if (pri > 8) return;
-      const lid = String(langId || selected.id || "1");
-      const key = name + "|" + embed + "|" + lid;
+      if (!/^https?:\/\//i.test(embed)) {
+        if (embed.indexOf("//") === 0) embed = "https:" + embed;
+        else return;
+      }
+      if (this.isVoe(server, embed)) return;
+      const pri = this.priorityOf(server, embed);
+      const key = variant + "|" + server + "|" + embed;
       if (seen[key]) return;
       seen[key] = 1;
+      const baseLabel = server;
+      const label = multi ? baseLabel + " (" + variant + ")" : baseLabel;
       out.push({
-        name: name,
-        embed: this.fix(embed),
-        langId: lid,
+        name: baseLabel,
+        variant: variant,
+        embed: embed,
         priority: pri,
+        isSelected: variant === selected,
+        baseLabel: label,
       });
     };
-
-    // video[0] es Tengu (no solicitado); 1 es Desu y 2 es Magi normalmente.
-    for (const idx of Object.keys(videos)) {
-      const src = videos[idx];
-      const btn = buttons[String(idx)] || {};
-      let name = String(btn.name || "").trim();
-      let langId = btn.langId || selected.id;
-      const low = name.toLowerCase();
-      if (low.indexOf("tengu") !== -1) continue;
-      if (low.indexOf("desu") === -1 && low.indexOf("magi") === -1) {
-        if (/\/jkplayer\/umv\b/i.test(src)) name = "Magi";
-        else if (/\/jkplayer\/um\b/i.test(src)) name = "Desu";
-        else if (/\/jkplayer\/jk\b/i.test(src) || low.indexOf("desuka") !== -1)
-          name = name || "Desuka";
-        else name = name || "Servidor";
-      }
-      if (name.toLowerCase().indexOf("desu") !== -1) name = "Desu";
-      else if (name.toLowerCase().indexOf("magi") !== -1) name = "Magi";
-      add(name, src, langId);
+    for (const v of variants) {
+      const arr = embeds[v];
+      if (!Array.isArray(arr)) continue;
+      for (const item of arr) add(v, item);
     }
 
-    const servers = this.jsonVar(s, "servers");
-    if (Array.isArray(servers)) {
-      for (const item of servers) {
-        if (!item || !item.remote) continue;
-        let embed = "";
-        const rem = String(item.remote).replace(/\s+/g, "");
-        if (/^https?:\/\//i.test(rem)) embed = this.fix(rem);
-        else embed = this.fix(this.b64(rem));
-        if (!/^https?:\/\//i.test(embed)) continue;
-        const sname = String(item.server || "").trim();
-        let name = "";
-        if (BYSE_RE.test(embed) || /filemoon/i.test(sname)) name = "Filemoon";
-        else if (
-          /streamwish|streamwish|hgcloud|hglink|streamhg|awish|vsembed|playnixes|hglamioz|medixiru|hanerix|audinifer|vibuxer|hgplaycdn|niramirus/i.test(
-            sname + " " + embed
-          )
-        )
-          name = "StreamWish";
-        else if (VOE_RE.test(embed) || /^voe$/i.test(sname)) name = "Voe";
-        else if (sname && !/^(mediafire|mega)$/i.test(sname)) name = sname;
-        else name = (embed.match(/^https?:\/\/([^\/]+)/i) || [])[1] || "Servidor";
-        const langId =
-          item.lang !== undefined && item.lang !== null
-            ? String(item.lang)
-            : selected.id;
-        add(name, embed, langId);
-      }
-    }
-
-    let chosen = out.filter((x) => x.langId === String(selected.id));
-    if (!chosen.length) chosen = out;
-    chosen.sort((a, b) => {
-      const am = a.langId === String(selected.id) ? 0 : 5;
-      const bm = b.langId === String(selected.id) ? 0 : 5;
-      return a.priority - b.priority || am - bm;
+    out.sort((a, b) => {
+      const as = a.isSelected ? 0 : 1;
+      const bs = b.isSelected ? 0 : 1;
+      return as - bs || a.priority - b.priority;
     });
 
     const used = {};
     const counters = {};
-    for (const srv of chosen) {
-      const baseName = srv.name;
-      let label = baseName;
+    for (const s of out) {
+      let label = s.baseLabel;
       if (used[label]) {
-        counters[baseName] = (counters[baseName] || 1) + 1;
-        label = baseName + " #" + counters[baseName];
-        while (used[label]) {
-          counters[baseName]++;
-          label = baseName + " #" + counters[baseName];
-        }
+        let n = (counters[s.baseLabel] || 1) + 1;
+        while (used[s.baseLabel + " #" + n]) n++;
+        counters[s.baseLabel] = n;
+        label = s.baseLabel + " #" + n;
       }
       used[label] = 1;
-      srv.label = label;
+      s.label = label;
     }
 
     return {
-      servers: chosen,
-      language: this.normalizeLangLabel(selected.label || "Japonés sub. español"),
-      selectedId: String(selected.id || "1"),
+      servers: out,
+      language: this.variantLabel(selected),
+      selectedVariant: selected,
+      variants: variants,
+      episode: ep,
+      media: data.media || null,
       pageUrl: pageUrl,
     };
   }
 
-  parseLangOptions(html) {
-    const out = [];
-    const sel = String(html || "").match(
-      /<select[^>]*id=["']deflang["'][^>]*>([\s\S]*?)<\/select>/i
-    );
-    if (!sel) return out;
-    const re = /<option[^>]*value=["']([^"']+)["'][^>]*>([\s\S]*?)<\/option>/gi;
-    let m;
-    while ((m = re.exec(sel[1])) !== null) {
-      const label = this.clean(m[2]);
-      if (label) out.push({ id: m[1], label: label });
-    }
-    return out;
-  }
-
-  priorityOf(name, url) {
-    const n = String(name || "").toLowerCase();
-    const u = String(url || "").toLowerCase();
-    if (n.indexOf("filemoon") !== -1 || BYSE_RE.test(u)) return 0;
-    if (
-      n.indexOf("streamwish") !== -1 ||
-      /hgcloud|hglink|streamwish|streamhg|awish|vsembed|playnixes|hglamioz|medixiru|hanerix|audinifer|vibuxer|hgplaycdn|niramirus/.test(
-        u
-      )
-    )
-      return 1;
-    if (n.indexOf("desu") !== -1 || /\/jkplayer\/um\?/i.test(u)) return 2;
-    if (n.indexOf("magi") !== -1 || /\/jkplayer\/umv\?/i.test(u)) return 3;
-    if (n.indexOf("voe") !== -1 || VOE_RE.test(u)) return 4;
-    if (n.indexOf("desuka") !== -1 || /\/jkplayer\/jk\?/i.test(u)) return 5;
-    if (/vidhide|vidara|vids\.st|savefiles|dood|streamhide/i.test(n + " " + u))
-      return 6;
-    return 7;
-  }
-
   async resolveServer(srv, referer) {
-    const url = this.fix(srv.embed || "");
-    const name = String(srv.name || "").toLowerCase();
-    if (name.indexOf("desu") !== -1 || name.indexOf("magi") !== -1) {
-      return await this.desuMagi(url, referer);
+    const url = this.fix((srv && srv.embed) || "");
+    const name = String((srv && srv.name) || "").toLowerCase();
+    if (!url) return null;
+    if (this.isVoe(name, url)) {
+      this._lastResolveError = "Voe no esta disponible.";
+      return null;
     }
-    if (/\/jkplayer\/umv?\?/i.test(url)) {
-      return await this.desuMagi(url, referer);
-    }
-    if (name.indexOf("filemoon") !== -1 || BYSE_RE.test(url)) {
+    if (name.indexOf("byse") !== -1 || BYSE_RE.test(url)) {
       return await this.byse(url);
     }
-    if (name.indexOf("streamwish") !== -1) {
-      return await this.streamwish(url);
+    if (/zilla-networks\.com/i.test(url)) {
+      return await this.zilla(url);
     }
-    if (name.indexOf("voe") !== -1 || VOE_RE.test(url)) {
-      return await this.voe(url);
+    if (/uns\.bio/i.test(url) || name.indexOf("upnshare") !== -1) {
+      return await this.upnshare(url);
+    }
+    if (/mp4upload/i.test(url) || name.indexOf("mp4upload") !== -1) {
+      return await this.mp4upload(url);
+    }
+    if (
+      name.indexOf("streamwish") !== -1 ||
+      name.indexOf("vsembed") !== -1 ||
+      /streamwish|vsembed|hgcloud|hglink|streamhg|awish|playnixes|hglamioz|medixiru|hanerix|audinifer|vibuxer|hgplaycdn|niramirus/i.test(
+        url
+      )
+    ) {
+      return await this.streamwish(url);
     }
     return await this.resolveEmbed(url, referer);
   }
 
   async resolveEmbed(embed, referer) {
-    const src = this.fix(embed);
-    if (!src) return null;
-    if (/\.m3u8(\?|#|$)/i.test(src)) {
-      return {
-        type: "hls",
-        url: src,
-        headers: { Referer: referer || SITE + "/", "User-Agent": UA },
-        subtitles: [],
-      };
-    }
-    if (/\.mp4(\?|#|$)/i.test(src)) {
-      return {
-        type: "mp4",
-        url: src,
-        headers: { Referer: referer || SITE + "/", "User-Agent": UA },
-        subtitles: [],
-      };
-    }
-    if (/\/jkplayer\/umv?\?/i.test(src) || /\/jkplayer\//i.test(src)) {
-      return await this.desuMagi(src, referer);
-    }
-    if (BYSE_RE.test(src)) {
-      const r = await this.byse(src);
-      if (this.ok(r)) return r;
-    }
-    if (
-      /streamwish|streamwish|hgcloud|hglink|streamhg|awish|vsembed|playnixes|hglamioz|medixiru|hanerix|audinifer|vibuxer|hgplaycdn|niramirus/i.test(
-        src
-      )
-    ) {
-      const r = await this.streamwish(src);
-      if (this.ok(r)) return r;
-    }
-    if (VOE_RE.test(src) || /voe/i.test(this.originOf(src))) {
-      const r = await this.voe(src);
-      if (this.ok(r)) return r;
-    }
-    let html = "";
     try {
-      html = await this.request("", {
-        headers: {
-          "Miru-Url": src,
-          Referer: referer || SITE + "/",
-          "User-Agent": UA,
-        },
-      });
-    } catch (_) {
-      html = "";
-    }
-    if (typeof html !== "string" || !html) return null;
-    return this.findStream(html, src);
-  }
-
-  // Desu (/jkplayer/um) y Magi (/jkplayer/umv) entregan un m3u8 en el HTML.
-  async desuMagi(embed, referer) {
-    try {
-      const url = this.fix(embed);
-      const pageRef =
-        referer && /^https?:\/\/jkanime\.net\//i.test(referer)
-          ? referer
-          : SITE + "/";
+      const src = this.fix(embed);
+      if (!src) return null;
+      if (this.isVoe("", src)) {
+        this._lastResolveError = "Voe no esta disponible.";
+        return null;
+      }
+      if (/\.m3u8(\?|#|$)/i.test(src)) {
+        return {
+          type: "hls",
+          url: src,
+          headers: { Referer: referer || SITE_URL, "User-Agent": UA },
+          subtitles: [],
+        };
+      }
+      if (/\.mp4(\?|#|$)/i.test(src)) {
+        return {
+          type: "mp4",
+          url: src,
+          headers: { Referer: referer || SITE_URL, "User-Agent": UA },
+          subtitles: [],
+        };
+      }
+      if (/zilla-networks\.com/i.test(src)) {
+        const r = await this.zilla(src);
+        if (this.ok(r)) return r;
+      }
+      if (/uns\.bio/i.test(src)) {
+        const r = await this.upnshare(src);
+        if (this.ok(r)) return r;
+      }
+      if (/mp4upload\.com/i.test(src)) {
+        const r = await this.mp4upload(src);
+        if (this.ok(r)) return r;
+      }
+      if (/turbovio\.com|turboembed\.com/i.test(src)) {
+        const r = await this.turboEmbed(src);
+        if (this.ok(r)) return r;
+      }
+      if (/vsembed|streamwish|hgcloud|hglink|streamhg|awish|playnixes|hglamioz|medixiru|hanerix|audinifer|vibuxer|hgplaycdn|niramirus/i.test(src)) {
+        const r = await this.streamwish(src);
+        if (this.ok(r)) return r;
+      }
+      if (BYSE_RE.test(src)) {
+        const r = await this.byse(src);
+        if (this.ok(r)) return r;
+      }
       let html = "";
       try {
         html = await this.request("", {
           headers: {
-            "Miru-Url": url,
-            "Referer": pageRef,
+            "Miru-Url": src,
+            Referer: referer || SITE_URL,
             "User-Agent": UA,
-            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
           },
         });
       } catch (_) {
         html = "";
       }
       if (typeof html !== "string" || !html) return null;
-      let m = html.match(/https?:\/\/[^'"\s<>]+\.m3u8[^'"\s<>]*/i);
+      return this.findStream(html, src);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // ---- Zilla (HLS) -------------------------------------------------------
+  async zilla(embed) {
+    try {
+      const src = this.fix(embed);
+      const m =
+        src.match(/zilla-networks\.com\/play\/([A-Za-z0-9]+)/i) ||
+        src.match(/\/play\/([A-Za-z0-9]{8,})/i);
       if (!m) {
-        const esc = html.match(/https?:\\\/\\\/[^'"\s<>]+\.m3u8[^'"\s<>]*/i);
-        if (esc) m = [esc[0].replace(/\\\//g, "/")];
-      }
-      if (!m) return null;
-      const stream = this.fix(m[0]).replace(/&amp;/gi, "&");
-      if (this.isExpiredUrl(stream)) {
-        this._lastResolveError = "El enlace del reproductor expiró.";
+        this._lastResolveError = "Zilla: enlace invalido.";
         return null;
       }
+      const url = "https://player.zilla-networks.com/m3u8/" + m[1];
       const out = {
         type: "hls",
-        url: stream,
-        headers: { "Referer": SITE + "/", "User-Agent": UA },
+        url: url,
+        headers: {
+          "User-Agent": UA,
+          "Referer": "https://player.zilla-networks.com/",
+          "Origin": "https://player.zilla-networks.com",
+          "Sec-Fetch-Site": "same-origin",
+        },
         subtitles: [],
       };
       if (!(await this.probe(out))) {
-        this._lastResolveError = "El m3u8 no respondió.";
+        this._lastResolveError = "El m3u8 de Zilla no respondio.";
         return null;
       }
       return out;
     } catch (_) {
       return null;
+    }
+  }
+
+  // ---- UPNShare -> TurboEmbed -------------------------------------------
+  async upnshare(embed) {
+    try {
+      const src = this.fix(embed);
+      const origin = "https://animeav1.uns.bio";
+      let id = "";
+      const hm = src.match(/#([A-Za-z0-9_-]{3,})/);
+      if (hm) id = hm[1];
+      if (!id) {
+        const qm = src.match(/[?&](?:file1|id|v|code)=([^&#]+)/i);
+        if (qm) id = decodeURIComponent(qm[1]);
+      }
+      if (!id) {
+        const path = src.split("#")[0].split("?")[0].replace(/\/+$/, "");
+        const tail = path.slice(path.lastIndexOf("/") + 1);
+        if (/^[A-Za-z0-9_-]{3,}$/.test(tail)) id = tail;
+      }
+      if (!id) {
+        this._lastResolveError = "UPNShare: enlace invalido.";
+        return null;
+      }
+      let info = null;
+      try {
+        info = await this.jsonGet(
+          origin +
+            "/api/public/resolve?file1=" +
+            encodeURIComponent(id) +
+            "&host=animeav1.uns.bio",
+          {
+            "Referer": origin + "/",
+            "X-Forwarded-Host": "animeav1.uns.bio",
+            "User-Agent": UA,
+            "Accept": "application/json, text/plain, */*",
+          }
+        );
+      } catch (_) {
+        info = null;
+      }
+      const target = info && info.url ? this.fix(info.url) : "";
+      if (!target) {
+        this._lastResolveError = "UPNShare no devolvio el reproductor.";
+        return null;
+      }
+      if (/turboembed\.com|turbovio\.com/i.test(target)) {
+        const r = await this.turboEmbed(target);
+        if (this.ok(r)) return r;
+      }
+      const r2 = await this.resolveEmbed(target, origin + "/");
+      if (this.ok(r2)) return r2;
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async turboEmbed(embed) {
+    try {
+      const src = this.fix(embed);
+      let slug = "";
+      let sm = src.match(/\/e\/([A-Za-z0-9_-]+)/i);
+      if (!sm) sm = src.match(/\/embed\/([A-Za-z0-9_-]+)/i);
+      if (!sm) sm = src.match(/\/download\/([A-Za-z0-9_-]+)/i);
+      if (sm) slug = sm[1];
+      if (!slug && /^[A-Za-z0-9_-]{2,}$/.test(src)) slug = src;
+      if (!slug) {
+        const cleanPath = src.split("#")[0].split("?")[0].replace(/\/+$/, "");
+        const tail = cleanPath.slice(cleanPath.lastIndexOf("/") + 1);
+        if (/^[A-Za-z0-9_-]{2,}$/.test(tail)) slug = tail;
+      }
+      if (!slug) {
+        this._lastResolveError = "TurboEmbed: enlace invalido.";
+        return null;
+      }
+      const origin = TURBO_ORIGIN;
+      const page = origin + "/" + slug;
+      const api = {
+        "User-Agent": UA,
+        "Referer": page,
+        "Origin": origin,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+      };
+      let info = null;
+      try {
+        info = await this.jsonGet(
+          origin + "/api/stream?s=" + encodeURIComponent(slug) + "&ld=1",
+          api
+        );
+      } catch (_) {
+        info = null;
+      }
+      const d = info && (info.data || info);
+      let a = "";
+      let b = "";
+      if (d && typeof d === "object") {
+        const poster = String(
+          d.poster || (d.slide && (d.slide.sprite || d.slide.url)) || ""
+        );
+        const pm = poster.match(/\/img\/([A-Za-z0-9]+)\/([A-Za-z0-9]+)\//);
+        if (pm) {
+          a = pm[1];
+          b = pm[2];
+        }
+      }
+      if (a && b) {
+        for (const host of TURBO_HOSTS) {
+          const url = "https://" + host + "/" + a + "/play/" + b + "/master.txt";
+          let body = "";
+          try {
+            body = await this.request("", {
+              headers: {
+                "Miru-Url": url,
+                "Referer": origin + "/",
+                "Origin": origin,
+                "User-Agent": UA,
+                "Accept": "*/*",
+              },
+            });
+          } catch (_) {
+            body = "";
+          }
+          if (typeof body === "string" && body.indexOf("#EXTM3U") !== -1) {
+            return {
+              type: "hls",
+              url: url,
+              headers: { "Referer": origin + "/", "User-Agent": UA },
+              subtitles: [],
+            };
+          }
+        }
+      }
+      return await this.turboDownload(slug, api);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  sleep(ms) {
+    return new Promise((res) => {
+      if (typeof setTimeout !== "function") {
+        res();
+        return;
+      }
+      setTimeout(res, ms);
+    });
+  }
+
+  async turboDownload(slug, api) {
+    try {
+      const origin = TURBO_ORIGIN;
+      const dlHeaders = Object.assign({}, api, {
+        "Referer": origin + "/download/" + slug,
+      });
+      const tiers = await this.jsonGet(
+        origin + "/api/download/tiers?s=" + encodeURIComponent(slug),
+        dlHeaders
+      );
+      const td = tiers && (tiers.data || tiers);
+      const list = td && Array.isArray(td.tiers) ? td.tiers : [];
+      if (!list.length) {
+        this._lastResolveError = "TurboEmbed no tiene descargas.";
+        return null;
+      }
+      let pick = null;
+      for (const t of list) {
+        if (!t || !t.file) continue;
+        if (!pick) {
+          pick = t;
+          continue;
+        }
+        const h = Number(t.height) || 0;
+        const ph = Number(pick.height) || 0;
+        if (h > ph) pick = t;
+      }
+      if (!pick) return null;
+      const jsonHeaders = Object.assign({}, dlHeaders, {
+        "Content-Type": "application/json",
+      });
+      const ticketRes = await this.jsonPost(
+        origin + "/api/download/ticket",
+        jsonHeaders,
+        JSON.stringify({ s: slug, t: String(pick.file) })
+      );
+      const tk = ticketRes && (ticketRes.data || ticketRes);
+      const ticket = tk && tk.ticket;
+      if (!ticket) {
+        this._lastResolveError = "TurboEmbed no entrego ticket.";
+        return null;
+      }
+      let waitMs = Number(tk.wait_ms);
+      if (!(waitMs > 0)) waitMs = 5000;
+      waitMs = Math.min(Math.max(waitMs + 450, 1500), 8500);
+      await this.sleep(waitMs);
+      let link = "";
+      for (let attempt = 0; attempt < 2 && !link; attempt++) {
+        try {
+          const lk = await this.jsonPost(
+            origin + "/api/download/link",
+            jsonHeaders,
+            JSON.stringify({ ticket: ticket })
+          );
+          const ld = lk && (lk.data || lk);
+          if (ld && ld.url) link = this.fix(ld.url);
+        } catch (_) {
+          link = "";
+        }
+        if (!link && attempt === 0) await this.sleep(1200);
+      }
+      if (!link) {
+        this._lastResolveError = "TurboEmbed no entrego el enlace.";
+        return null;
+      }
+      return {
+        type: "mp4",
+        url: link,
+        headers: { "Referer": origin + "/download/" + slug, "User-Agent": UA },
+        subtitles: [],
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // ---- MP4Upload ---------------------------------------------------------
+  async mp4upload(embed) {
+    try {
+      const src = this.fix(embed);
+      let html = "";
+      try {
+        html = await this.request("", {
+          headers: {
+            "Miru-Url": src,
+            "Referer": SITE_URL,
+            "User-Agent": UA,
+            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+          },
+        });
+      } catch (_) {
+        html = "";
+      }
+      if (typeof html !== "string" || !html) {
+        this._lastResolveError = "MP4Upload no respondio.";
+        return null;
+      }
+      let m = html.match(/<video[^>]+src=["']([^"']+)["']/i);
+      if (!m) m = html.match(/src\s*:\s*["'](https?:[^"']+\.mp4[^"']*)["']/i);
+      if (!m) m = html.match(/["'](https?:\/\/[^"'\\\s]+\.mp4[^"'\\\s]*)["']/i);
+      if (!m) {
+        const un = this.findStream(html, src);
+        if (un && un.type === "mp4") return un;
+        this._lastResolveError = "MP4Upload no expuso el video.";
+        return null;
+      }
+      let url = this.fix(m[1]);
+      if (!/^https?:\/\//i.test(url)) {
+        if (url.indexOf("//") === 0) url = "https:" + url;
+        else return null;
+      }
+      return {
+        type: "mp4",
+        url: url,
+        headers: { "Referer": src, "User-Agent": UA },
+        subtitles: [],
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  clean(s) {
+    return String(s || "")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/&quot;/gi, '"')
+      .replace(/&#0?39;|&apos;/gi, "'")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(parseInt(n, 10)))
+      .replace(/&#x([0-9a-f]+);/gi, (_, n) =>
+        String.fromCharCode(parseInt(n, 16))
+      )
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  reqHeaders(url, referer) {
+    return {
+      "Miru-Url": url,
+      "User-Agent": UA,
+      "Referer": referer || SITE + "/",
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "es-MX,es;q=0.9,en;q=0.8",
+    };
+  }
+
+  async get(url, referer) {
+    try {
+      return await this.request("", {
+        headers: this.reqHeaders(url, referer),
+      });
+    } catch (_) {
+      return "";
     }
   }
 
@@ -1219,6 +1894,7 @@ export default class extends Extension {
     ]);
   }
 
+  // ---- Archivo: Byse / Filemoon (API con captcha PoW) ----
   async byse(embed) {
     try {
       const src = this.fix(embed);
@@ -1256,8 +1932,15 @@ export default class extends Extension {
 
       await this.jsonGet(io + "/api/videos/" + id + "/embed/settings", frame);
 
-      const viewer = this.rnd(16) + this.rnd(16);
-      const device = this.rnd(16) + this.rnd(16);
+      // El reproductor actual exige atestacion de dispositivo (firma P-256 de
+      // un nonce) y envia ese fingerprint en captcha/verify/playback. Sin el,
+      // POST /embed/playback responde 403 (o 405 sin fingerprint).
+      const fp = await this.byseAttest(io, frame);
+
+      const viewer =
+        fp && fp.viewer_id ? fp.viewer_id : this.rnd(16) + this.rnd(16);
+      const device =
+        fp && fp.device_id ? fp.device_id : this.rnd(16) + this.rnd(16);
       const auth = Object.assign({}, frame, {
         "Cookie": "byse_viewer_id=" + viewer + "; byse_device_id=" + device,
       });
@@ -1265,7 +1948,7 @@ export default class extends Extension {
       const captcha = await this.jsonPost(
         io + "/api/videos/" + id + "/embed/captcha",
         Object.assign({}, auth, { "Content-Type": "application/json" }),
-        "{}"
+        fp ? JSON.stringify({ fingerprint: fp }) : "{}"
       );
       if (!captcha || !captcha.pow_token) return null;
 
@@ -1285,24 +1968,40 @@ export default class extends Extension {
       }
       if (solution === null) return null;
 
+      const verifyBody = { pow_token: captcha.pow_token, solution: solution };
+      if (fp) verifyBody.fingerprint = fp;
       const verify = await this.jsonPost(
         io + "/api/videos/" + id + "/embed/captcha/verify",
         Object.assign({}, auth, { "Content-Type": "application/json" }),
-        JSON.stringify({ pow_token: captcha.pow_token, solution: solution })
+        JSON.stringify(verifyBody)
       );
       if (!verify || !verify.token || (verify.status && verify.status !== "ok")) {
         return null;
       }
 
-      // Sin atestacion de huella el reproductor nuevo pide el playback con GET
-      // y el token de captcha; el POST con huella falsa devuelve 403.
-      let playback = await this.jsonGet(
-        io + "/api/videos/" + id + "/embed/playback",
-        Object.assign({}, auth, {
-          "Accept": "*/*",
-          "X-Captcha-Token": verify.token,
-        })
-      );
+      let playback = null;
+      if (fp) {
+        playback = await this.jsonPost(
+          io + "/api/videos/" + id + "/embed/playback",
+          Object.assign({}, auth, {
+            "Content-Type": "application/json",
+            "Accept": "*/*",
+            "X-Captcha-Token": verify.token,
+          }),
+          JSON.stringify({ fingerprint: fp })
+        );
+      }
+      // Respaldo para hosts con la API anterior: GET con el token de captcha
+      // o POST con una huella local si la atestacion no estuvo disponible.
+      if (!playback || !playback.playback) {
+        playback = await this.jsonGet(
+          io + "/api/videos/" + id + "/embed/playback",
+          Object.assign({}, auth, {
+            "Accept": "*/*",
+            "X-Captcha-Token": verify.token,
+          })
+        );
+      }
       if (!playback || !playback.playback) {
         playback = await this.jsonPost(
           io + "/api/videos/" + id + "/embed/playback",
@@ -1312,7 +2011,7 @@ export default class extends Extension {
             "X-Captcha-Token": verify.token,
           }),
           JSON.stringify({
-            fingerprint: {
+            fingerprint: fp || {
               token: verify.token,
               viewer_id: viewer,
               device_id: device,
@@ -1350,6 +2049,100 @@ export default class extends Extension {
     }
   }
 
+  // Atestacion de dispositivo de Byse: /access/challenge -> firma ECDSA
+  // P-256 (SHA-256) del nonce -> /access/attest. El token resultante se
+  // reutiliza unos minutos para no repetir la firma en cada reproduccion.
+  async byseAttest(io, frame) {
+    try {
+      const now = Date.now();
+      const cache = this._byseAttest;
+      if (
+        cache &&
+        cache.io === io &&
+        cache.exp > now + 60000 &&
+        cache.token
+      ) {
+        return {
+          token: cache.token,
+          viewer_id: cache.viewer_id,
+          device_id: cache.device_id,
+        };
+      }
+      if (typeof CryptoJS === "undefined") return null;
+      if (!this._byseKey) this._byseKey = p256KeyPair();
+      const key = this._byseKey;
+      if (!key) return null;
+
+      const headers = Object.assign({}, frame, {
+        "Origin": io,
+        "Referer": io + "/",
+        "Content-Type": "application/json",
+      });
+      delete headers["x-embed-parent"];
+
+      const challenge = await this.jsonPost(
+        io + "/api/videos/access/challenge",
+        headers,
+        "{}"
+      );
+      if (!challenge || !challenge.challenge_id || !challenge.nonce) {
+        return null;
+      }
+
+      const hashHex = CryptoJS.SHA256(String(challenge.nonce)).toString(
+        CryptoJS.enc.Hex
+      );
+      const signature = p256Sign(key, hashHex);
+      if (!signature) return null;
+
+      const client = {
+        user_agent: UA,
+        platform: "Windows",
+        languages: ["es-ES", "es"],
+        timezone: "America/Mexico_City",
+      };
+      const body = {
+        viewer_id: "",
+        device_id: "",
+        challenge_id: challenge.challenge_id,
+        nonce: challenge.nonce,
+        signature: signature,
+        public_key: key.jwk,
+        client: client,
+        storage: {},
+        attributes: { entropy: "low" },
+      };
+      const att = await this.jsonPost(
+        io + "/api/videos/access/attest",
+        headers,
+        JSON.stringify(body)
+      );
+      if (!att || !att.token || !att.viewer_id || !att.device_id) {
+        return null;
+      }
+      let exp = now + 8 * 60 * 1000;
+      const parsedExp = Date.parse(String(att.expires_at || ""));
+      if (!isNaN(parsedExp)) exp = Math.min(exp, parsedExp);
+      this._byseAttest = {
+        io: io,
+        token: att.token,
+        viewer_id: att.viewer_id,
+        device_id: att.device_id,
+        exp: exp,
+      };
+      return {
+        token: att.token,
+        viewer_id: att.viewer_id,
+        device_id: att.device_id,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Prueba de trabajo de Byse (sha256-leading-zero-bits). Version optimizada:
+  // estado en variables escalares y mix en linea (mismo resultado, ~5x mas
+  // rapida que la version con arrays y funciones auxiliares, clave en QuickJS).
   solvePow(nonce, difficulty) {
     try {
       if (!nonce) return null;
@@ -1644,168 +2437,7 @@ export default class extends Extension {
       return null;
     }
   }
-  async voe(embed) {
-    try {
-      const src = this.fix(embed);
-      const id = (src.split("?")[0].split("/").filter(Boolean).pop() || "").trim();
-      if (!id) return null;
-      const search = (src.match(/\?[^#]*/) || [""])[0];
-      const host = (this.originOf(src) || "").replace(/^https?:\/\//i, "");
-      if (!host) return null;
-      const hosts = [host].concat(VOE_MIRRORS);
-      const seen = {};
-      let html = "";
-      let origin = this.originOf(src);
-      // Presupuesto total de Voe (incluye resolver el reto Altcha) para no
-      // exceder el timeout de servidor (15 s).
-      const deadline = Date.now() + 13000;
-      for (const h of hosts) {
-        if (seen[h]) continue;
-        if (Date.now() > deadline) break;
-        seen[h] = true;
-        let pageUrl = "https://" + h + "/e/" + id + search;
-        let res = "";
-        try {
-          res = await this.request("", {
-            headers: { "Miru-Url": pageUrl, "Referer": "https://google.com/", "User-Agent": UA },
-          });
-        } catch (_) {
-          continue;
-        }
-        if (typeof res !== "string" || !res) continue;
-        const red = res.match(/window\.location\.href\s*=\s*['"](https?:\/\/[^'"]+)['"]/i);
-        if (red && res.indexOf("application/json") === -1 && res.indexOf("altcha-widget") === -1) {
-          pageUrl = red[1];
-          try {
-            const r2 = await this.request("", {
-              headers: { "Miru-Url": pageUrl, "Referer": h, "User-Agent": UA },
-            });
-            if (typeof r2 === "string" && r2) {
-              res = r2;
-              origin = this.originOf(pageUrl) || origin;
-            }
-          } catch (_) {}
-        } else {
-          origin = this.originOf(pageUrl) || origin;
-        }
-        if (res.indexOf("altcha-widget") !== -1 || /Confirm you/i.test(res)) {
-          const solved = await this.voeAltcha(pageUrl, res, deadline);
-          if (!solved) continue;
-          res = solved;
-          origin = this.originOf(pageUrl) || origin;
-        }
-        if (res.indexOf('<script type="application/json">["') !== -1 || /\.m3u8/i.test(res)) {
-          html = res;
-          break;
-        }
-      }
-      if (!html) return null;
-      let url = "";
-      const m = html.match(/<script type="application\/json">\["([^"]+)"\]<\/script>/);
-      if (m) {
-        const cfg = this.voeDecode(m[1]);
-        if (cfg) url = cfg.source || cfg.file || "";
-      }
-      if (!url) {
-        const d = html.match(/['"](https?:\/\/[^'"]+\.m3u8[^'"]*)['"]/i);
-        if (d) url = d[1];
-      }
-      if (!url) return null;
-      url = this.fix(url);
-      if (search && url.indexOf("t=") === -1) {
-        url += (url.indexOf("?") === -1 ? "?" : "&") + search.substring(1);
-      }
-      return {
-        type: /\.m3u8/i.test(url) ? "hls" : "mp4",
-        url: url,
-        headers: { Referer: origin + "/", "User-Agent": UA },
-        subtitles: [],
-      };
-    } catch (_) {
-      return null;
-    }
-  }
 
-  async voeAltcha(pageUrl, html, deadline) {
-    try {
-      const csrf = (html.match(/name=["']_token["']\s+value=["']([^"']+)["']/i) || [])[1] || "";
-      const chUrl = (html.match(/<altcha-widget[^>]*\schallenge=["']([^"']+)["']/i) || [])[1] || "";
-      if (!chUrl) return "";
-      const chRaw = await this.jsonGet(chUrl, { "Referer": pageUrl, "User-Agent": UA });
-      const ch = typeof chRaw === "string" ? JSON.parse(chRaw) : chRaw;
-      const p = ch && ch.parameters;
-      if (!p || !p.nonce || !p.salt || !p.keyPrefix || !ch.signature) return "";
-      const algo = String(p.algorithm || "");
-      const host = this.originOf(pageUrl);
-      const limit = deadline || Date.now() + 12000;
-      const cost = Number(p.cost) || 10000;
-      const keyLen = Number(p.keyLength) || 32;
-      const start = Date.now();
-      let sol = null;
-      if (!/384|512/i.test(algo)) {
-        // Altcha PBKDF2/SHA-256 con implementacion propia rapida (sin CryptoJS:
-        // su PBKDF2 puro es ~10x mas lento en el runtime de la app y agotaba
-        // el tiempo antes de probar suficientes contadores).
-        const solved = this.pbkdf2Sha256Prefix(
-          p.nonce,
-          p.salt,
-          cost,
-          keyLen,
-          String(p.keyPrefix || "").toLowerCase(),
-          limit
-        );
-        if (solved === null) return "";
-        if (solved) {
-          sol = {
-            counter: solved.counter,
-            derivedKey: solved.derivedKey,
-            time: Date.now() - start,
-          };
-        }
-      }
-      if (!sol && /384|512/i.test(algo)) {
-        if (typeof CryptoJS === "undefined" || !CryptoJS.PBKDF2) return "";
-        const hasher = /512/i.test(algo) ? CryptoJS.algo.SHA512 : CryptoJS.algo.SHA384;
-        const prefix = String(p.keyPrefix || "").toLowerCase();
-        const keyWords = Math.max(1, Math.round(keyLen / 4));
-        const salt = CryptoJS.enc.Hex.parse(p.salt);
-        for (let n = 0; n < 2000; n++) {
-          const ctr = (n >>> 0).toString(16).padStart(8, "0");
-          const pass = CryptoJS.enc.Hex.parse(p.nonce + ctr);
-          const dk = CryptoJS.PBKDF2(pass, salt, {
-            keySize: keyWords,
-            iterations: cost,
-            hasher: hasher,
-          });
-          const hex = dk.toString(CryptoJS.enc.Hex);
-          if (!prefix || hex.indexOf(prefix) === 0) {
-            sol = { counter: n, derivedKey: hex, time: Date.now() - start };
-            break;
-          }
-          if (Date.now() > limit) break;
-        }
-      }
-      if (!sol) return "";
-      const payload = this.b64ascii(
-        JSON.stringify({ challenge: { parameters: p, signature: ch.signature }, solution: sol })
-      );
-      const body = "_token=" + encodeURIComponent(csrf) + "&access=0&altcha=" + encodeURIComponent(payload);
-      const res = await this.request("", {
-        method: "post",
-        data: body,
-        headers: {
-          "Miru-Url": pageUrl,
-          "Referer": pageUrl,
-          "Origin": host,
-          "Content-Type": "application/x-www-form-urlencoded",
-          "User-Agent": UA,
-        },
-      });
-      return typeof res === "string" ? res : "";
-    } catch (_) {
-      return "";
-    }
-  }
   async swHost(host, id, search) {
     try {
       let html = await this.swGet(
@@ -2047,237 +2679,7 @@ export default class extends Extension {
       }
     });
   }
-  pbkdf2Sha256Prefix(nonceHex, saltHex, cost, keyLen, prefixHex, deadline) {
-    try {
-      const K = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-      ];
-      const W = new Uint32Array(64);
-      const compress = (state, block) => {
-        for (let i = 0; i < 16; i++) {
-          W[i] =
-            ((block[i * 4] << 24) |
-              (block[i * 4 + 1] << 16) |
-              (block[i * 4 + 2] << 8) |
-              block[i * 4 + 3]) |
-            0;
-        }
-        for (let i = 16; i < 64; i++) {
-          const a = W[i - 15];
-          const b = W[i - 2];
-          const s0 = ((a >>> 7) | (a << 25)) ^ ((a >>> 18) | (a << 14)) ^ (a >>> 3);
-          const s1 = ((b >>> 17) | (b << 15)) ^ ((b >>> 19) | (b << 13)) ^ (b >>> 10);
-          W[i] = (W[i - 16] + s0 + W[i - 7] + s1) | 0;
-        }
-        let a = state[0];
-        let b = state[1];
-        let c = state[2];
-        let d = state[3];
-        let e = state[4];
-        let f = state[5];
-        let g = state[6];
-        let h = state[7];
-        for (let i = 0; i < 64; i++) {
-          const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
-          const ch = (e & f) ^ (~e & g);
-          const t1 = (h + S1 + ch + K[i] + W[i]) | 0;
-          const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
-          const maj = (a & b) ^ (a & c) ^ (b & c);
-          const t2 = (S0 + maj) | 0;
-          h = g;
-          g = f;
-          f = e;
-          e = (d + t1) | 0;
-          d = c;
-          c = b;
-          b = a;
-          a = (t1 + t2) | 0;
-        }
-        state[0] = (state[0] + a) | 0;
-        state[1] = (state[1] + b) | 0;
-        state[2] = (state[2] + c) | 0;
-        state[3] = (state[3] + d) | 0;
-        state[4] = (state[4] + e) | 0;
-        state[5] = (state[5] + f) | 0;
-        state[6] = (state[6] + g) | 0;
-        state[7] = (state[7] + h) | 0;
-      };
-      const bytes = (hex) => {
-        const s = String(hex || "");
-        const arr = [];
-        for (let i = 0; i < s.length; i += 2) {
-          arr.push(parseInt(s.substr(i, 2), 16) || 0);
-        }
-        return new Uint8Array(arr);
-      };
-      const nonce = bytes(nonceHex);
-      const salt = bytes(saltHex);
-      const prefix = bytes(prefixHex);
-      if (
-        keyLen <= 0 ||
-        keyLen > 32 ||
-        nonce.length + 4 > 64 ||
-        salt.length + 4 > 51
-      ) {
-        return undefined;
-      }
-      const initState = new Uint32Array([
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-      ]);
-      const innerMid = new Uint32Array(8);
-      const outerMid = new Uint32Array(8);
-      const block = new Uint8Array(64);
-      const st = new Uint32Array(8);
-      const u = new Uint32Array(8);
-      const acc = new Uint32Array(8);
-      const tmp = new Uint32Array(8);
-      const out = new Uint8Array(keyLen);
 
-      for (let counter = 0; ; counter++) {
-        const ctr = [
-          (counter >>> 24) & 255,
-          (counter >>> 16) & 255,
-          (counter >>> 8) & 255,
-          counter & 255,
-        ];
-        for (let i = 0; i < 64; i++) block[i] = 0x36;
-        for (let i = 0; i < nonce.length; i++) block[i] ^= nonce[i];
-        for (let i = 0; i < 4; i++) block[nonce.length + i] ^= ctr[i];
-        innerMid.set(initState);
-        compress(innerMid, block);
-        for (let i = 0; i < 64; i++) block[i] = 0x5c;
-        for (let i = 0; i < nonce.length; i++) block[i] ^= nonce[i];
-        for (let i = 0; i < 4; i++) block[nonce.length + i] ^= ctr[i];
-        outerMid.set(initState);
-        compress(outerMid, block);
-
-        let first = true;
-        for (let iter = 0; iter < cost; iter++) {
-          let msgLen;
-          if (first) {
-            first = false;
-            for (let i = 0; i < 64; i++) block[i] = 0;
-            for (let i = 0; i < salt.length; i++) block[i] = salt[i];
-            block[salt.length] = 0;
-            block[salt.length + 1] = 0;
-            block[salt.length + 2] = 0;
-            block[salt.length + 3] = 1;
-            block[salt.length + 4] = 0x80;
-            msgLen = 64 + salt.length + 4;
-          } else {
-            for (let i = 0; i < 8; i++) {
-              block[i * 4] = (u[i] >>> 24) & 255;
-              block[i * 4 + 1] = (u[i] >>> 16) & 255;
-              block[i * 4 + 2] = (u[i] >>> 8) & 255;
-              block[i * 4 + 3] = u[i] & 255;
-            }
-            block[32] = 0x80;
-            for (let i = 33; i < 56; i++) block[i] = 0;
-            msgLen = 64 + 32;
-          }
-          const bits = msgLen * 8;
-          block[60] = (bits >>> 24) & 255;
-          block[61] = (bits >>> 16) & 255;
-          block[62] = (bits >>> 8) & 255;
-          block[63] = bits & 255;
-          st.set(innerMid);
-          compress(st, block);
-
-          for (let i = 0; i < 8; i++) {
-            block[i * 4] = (st[i] >>> 24) & 255;
-            block[i * 4 + 1] = (st[i] >>> 16) & 255;
-            block[i * 4 + 2] = (st[i] >>> 8) & 255;
-            block[i * 4 + 3] = st[i] & 255;
-          }
-          block[32] = 0x80;
-          for (let i = 33; i < 56; i++) block[i] = 0;
-          block[56] = 0;
-          block[57] = 0;
-          block[58] = 0;
-          block[59] = 0;
-          block[60] = 0;
-          block[61] = 0;
-          block[62] = 3;
-          block[63] = 0;
-          tmp.set(outerMid);
-          compress(tmp, block);
-          if (iter === 0) {
-            u.set(tmp);
-            acc.set(tmp);
-          } else {
-            u.set(tmp);
-            for (let i = 0; i < 8; i++) acc[i] ^= tmp[i];
-          }
-        }
-        for (let i = 0; i < keyLen; i++) {
-          out[i] = (acc[i >> 2] >>> (24 - (i & 3) * 8)) & 255;
-        }
-        let ok = true;
-        for (let i = 0; i < prefix.length; i++) {
-          if (out[i] !== prefix[i]) {
-            ok = false;
-            break;
-          }
-        }
-        if (ok) {
-          let hex = "";
-          for (let i = 0; i < keyLen; i++) {
-            hex += (out[i] < 16 ? "0" : "") + out[i].toString(16);
-          }
-          return { counter: counter, derivedKey: hex };
-        }
-        if (Date.now() > deadline) return null;
-      }
-    } catch (_) {
-      return undefined;
-    }
-  }
-
-  b64ascii(str) {
-    const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const s = String(str || "");
-    let out = "";
-    for (let i = 0; i < s.length; i += 3) {
-      const a = s.charCodeAt(i) & 255;
-      const b = i + 1 < s.length ? s.charCodeAt(i + 1) & 255 : 0;
-      const c = i + 2 < s.length ? s.charCodeAt(i + 2) & 255 : 0;
-      const n = (a << 16) | (b << 8) | c;
-      out += A[(n >> 18) & 63] + A[(n >> 12) & 63];
-      out += i + 1 < s.length ? A[(n >> 6) & 63] : "=";
-      out += i + 2 < s.length ? A[n & 63] : "=";
-    }
-    return out;
-  }
-
-  voeDecode(encoded) {
-    try {
-      const rot = String(encoded || "").replace(/[a-zA-Z]/g, (c) => {
-        const code = c.charCodeAt(0);
-        return String.fromCharCode((c <= "Z" ? 90 : 122) >= code + 13 ? code + 13 : code - 13);
-      });
-      let str = rot;
-      for (const tag of ["@$", "^^", "~@", "%?", "*~", "!!", "#&"]) {
-        str = str.split(tag).join("");
-      }
-      const first = this.b64u(str);
-      let off = "";
-      for (let i = 0; i < first.length; i++) {
-        off += String.fromCharCode(first.charCodeAt(i) - 3);
-      }
-      const rev = off.split("").reverse().join("");
-      return JSON.parse(this.utf8(this.b64u(rev)));
-    } catch (_) {
-      return null;
-    }
-  }
   findStream(text, referer) {
     if (!text || typeof text !== "string") return null;
     const headers = { Referer: referer || this.originOf(referer) + "/", "User-Agent": UA };

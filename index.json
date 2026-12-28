@@ -1,8 +1,8 @@
 [
     {
         "author": "YeaniFlix",
-        "description": "Anime en español (Japonés sub. español y Latino) vía JKAnime",
-        "icon": "https://cdn.jkdesa.com/assets3/css/img/favicon.ico",
+        "description": "Anime en español (Japonés sub. español y Latino) vía AnimeAV1",
+        "icon": "https://animeav1.com/favicon.png",
         "lang": "es",
         "license": "MIT",
         "name": "Anime Premium",
@@ -10,8 +10,11 @@
         "package": "animepremium",
         "type": "bangumi",
         "url": "https://raw.githubusercontent.com/yeflixlite/Anime/main/extensions/animepremium.js",
-        "version": "v0.2.1",
-        "webSite": "https://jkanime.net"
+        "version": "v0.3.0",
+        "webSite": "https://animeav1.com/",
+        "sha256": "fd2b224608811472d50aa4a5e9942967517428c786a1fd225c2ca03d15e4913e",
+        "size": 83700,
+        "versionCode": 300
     },
     {
         "author": "YeaniFlix",
