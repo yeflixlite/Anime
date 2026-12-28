@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         Yeflix
-// @version      v0.3.7
+// @version      v0.3.8
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
@@ -32,7 +32,7 @@ const RESOLVE_CACHE_MS = 15 * 60 * 1000;
 // Margen para la atestacion Byse (ECDSA P-256 en JS), el captcha nativo y la
 // red; antes 8 s quedaba muy justo en QuickJS y conexiones lentas.
 const SERVER_TIMEOUT_MS = 12000;
-const PROBE_TIMEOUT_MS = 4000;
+const PROBE_TIMEOUT_MS = 6000;
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -121,6 +121,7 @@ const SERVER_LABELS = {
   vidhide: "VidHide",
   mixdrop: "MixDrop",
   mp4upload: "MP4Upload",
+  vidsst: "Vidsst",
   generic: "Servidor",
 };
 
@@ -153,12 +154,13 @@ function serverOf(url) {
   if (/vidhide|earnvids|morencius|callistanise|minochinos|vsharea/.test(s)) return "vidhide";
   if (/mixdrop|mxdrop/.test(s)) return "mixdrop";
   if (/mp4upload/.test(s)) return "mp4upload";
+  if (/(^|\/\/|\.)vids\.st(\/|$)/i.test(s)) return "vidsst";
   return "";
 }
 
 // Prioridad de servidores (menor = mas prioritario / mas rapido de servir).
-// Filemoon primero (CineCalidad), luego StreamWish (Gnula), luego DoodStream
-// (MP4 directo) y por ultimo Voe. Coincide con lo que funciona en el proxy.
+// Filemoon primero (CineCalidad), luego StreamWish (Gnula), luego Vidara /
+// DoodStream y por ultimo Voe / Vidsst.
 function rankServer(server) {
   const s = String(server || "").toLowerCase();
   if (s === "filemoon") return 0;
@@ -169,6 +171,7 @@ function rankServer(server) {
   if (s === "vidhide") return 5;
   if (s === "mixdrop") return 6;
   if (s === "mp4upload") return 7;
+  if (s === "vidsst") return 8;
   return 9;
 }
 
@@ -184,6 +187,7 @@ function serverFromLabel(label) {
   if (/vidhide|earnvids/.test(s)) return "vidhide";
   if (/mixdrop/.test(s)) return "mixdrop";
   if (/mp4upload/.test(s)) return "mp4upload";
+  if (/vids\.?st/.test(s)) return "vidsst";
   return "";
 }
 
@@ -1036,12 +1040,19 @@ export default class extends Extension {
     }
     const lang = String(language || "");
 
-    const tasks = [];
+    const primaryTasks = [];
+    const fallbackTasks = [];
+    const pushTask = (i, task) => {
+      const srv = String((servers[i] && servers[i].server) || "").toLowerCase();
+      if (rankServer(srv) <= 4) primaryTasks.push(task);
+      else fallbackTasks.push(task);
+    };
     for (let i = 0; i < servers.length; i++) {
       const opt = servers[i];
       if (!opt) continue;
       if (opt.embed) {
-        tasks.push(
+        pushTask(
+          i,
           this.limit(
             this.resolveOne(
               {
@@ -1059,7 +1070,8 @@ export default class extends Extension {
         );
       }
       if (opt.url && !this.isExpiredUrl(opt.url)) {
-        tasks.push(
+        pushTask(
+          i,
           this.limit(
             this.resolveOne(
               {
@@ -1077,7 +1089,10 @@ export default class extends Extension {
       }
     }
 
-    const picked = await this.firstOk(tasks);
+    let picked = primaryTasks.length ? await this.firstOk(primaryTasks) : null;
+    if (!picked && fallbackTasks.length) {
+      picked = await this.firstOk(fallbackTasks);
+    }
     const result = picked ? picked.r : null;
     const chosen = picked ? picked.i : -1;
 
@@ -1873,19 +1888,28 @@ export default class extends Extension {
       const clean = src.split("#")[0].split("?")[0];
       const m = clean.match(/\/(?:e|v|embed)\/([A-Za-z0-9]+)/);
       if (!origin || !m) return null;
-      const data = await this.jsonPost(
-        origin + "/api/stream",
-        {
-          "Content-Type": "application/json",
-          "Accept": "application/json, text/plain, */*",
-          "Origin": origin,
-          "Referer": clean,
-          "User-Agent": UA,
-        },
-        JSON.stringify({ filecode: m[1], device: "web", codecs: [] })
-      );
+      const postStream = async () =>
+        this.jsonPost(
+          origin + "/api/stream",
+          {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/plain, */*",
+            "Origin": origin,
+            "Referer": clean,
+            "User-Agent": UA,
+          },
+          JSON.stringify({ filecode: m[1], device: "web", codecs: [] })
+        );
+      let data = await postStream();
+      if (!data || typeof data !== "object" || !data.streaming_url) {
+        // Algunos nodos/IPs requieren visitar la ficha del embed primero.
+        await this.swGet(clean, origin + "/");
+        data = await postStream();
+      }
       if (!data || typeof data !== "object") return null;
-      const url = data.streaming_url;
+      let url = String(data.streaming_url || "").trim();
+      if (url.startsWith("//")) url = "https:" + url;
+      else if (url.startsWith("/")) url = origin + url;
       if (!url || !/^https?:\/\//i.test(url)) return null;
       return {
         type: /\.m3u8/i.test(url) ? "hls" : "mp4",
