@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         Yeflix
-// @version      v0.3.8
+// @version      v0.3.9
 // @author       YeaniFlix
 // @lang         es
 // @license      MIT
@@ -13,8 +13,9 @@
 
 // Yeflix - catalogo propio publicado desde el panel local.
 // Lee catalogo.json y reproduce los enlaces guardados resolviendo el embed
-// al momento de reproducir (Filemoon/Byse, DoodStream, StreamWish, Voe o un
-// embed generico). El enlace directo guardado solo se usa como respaldo.
+// al momento de reproducir (Filemoon/Byse, DoodStream, StreamWish, Voe, Vidara,
+// Vimeos/Videoapp o un embed generico). El enlace directo guardado solo se usa
+// como respaldo.
 //
 // Los servidores viven "adentro" del reproductor:
 //   detail() agrupa por idioma (o "Ver" para peliculas sin idioma) y cada
@@ -122,6 +123,8 @@ const SERVER_LABELS = {
   mixdrop: "MixDrop",
   mp4upload: "MP4Upload",
   vidsst: "Vidsst",
+  vimeos: "Vimeos",
+  videoapp: "Videoapp",
   generic: "Servidor",
 };
 
@@ -150,6 +153,8 @@ function serverOf(url) {
   if (/doodstream|my3cloud|ds2play|playmogo|dood\.(wf|to|so|pm|cx|la|sh|watch|li|yt)/.test(s)) return "doodstream";
   if (/streamwish|vsembed|playnixes|hglamioz|medixiru|hglink|streamhg|awish|listeamed|streamhide|hanerix|audinifer|vibuxer|hgplaycdn|niramirus|dhcplay|hgcloud/.test(s)) return "streamwish";
   if (/voe\.sx|v-?o-?e\.|derricknationtop|johnfullwonder|charlestoughrace|timmaybealready|richardquestionbuilding|nicolehappyoutside|rebeccapracticeloss/.test(s)) return "voe";
+  if (/(^|\/\/|\.)videoapp\./i.test(s)) return "videoapp";
+  if (/(^|\/\/|\.)vimeos\./i.test(s)) return "vimeos";
   if (/vidaraa?\.(to|cc)|(^|\/\/)([a-z0-9-]+\.)*vidara\./.test(s)) return "vidara";
   if (/vidhide|earnvids|morencius|callistanise|minochinos|vsharea/.test(s)) return "vidhide";
   if (/mixdrop|mxdrop/.test(s)) return "mixdrop";
@@ -165,14 +170,16 @@ function rankServer(server) {
   const s = String(server || "").toLowerCase();
   if (s === "filemoon") return 0;
   if (s === "streamwish") return 1;
-  if (s === "vidara") return 2;
-  if (s === "doodstream") return 3;
-  if (s === "voe") return 4;
-  if (s === "vidhide") return 5;
-  if (s === "mixdrop") return 6;
-  if (s === "mp4upload") return 7;
-  if (s === "vidsst") return 8;
-  return 9;
+  if (s === "vimeos") return 2;
+  if (s === "videoapp") return 3;
+  if (s === "vidara") return 4;
+  if (s === "doodstream") return 5;
+  if (s === "voe") return 6;
+  if (s === "vidhide") return 7;
+  if (s === "mixdrop") return 8;
+  if (s === "mp4upload") return 9;
+  if (s === "vidsst") return 10;
+  return 11;
 }
 
 // Reconoce grupos que en realidad son "un servidor" (Filemoon, DoodStream...).
@@ -183,6 +190,8 @@ function serverFromLabel(label) {
   if (/dood/.test(s)) return "doodstream";
   if (/stream\s*wish|streamwish|listeamed|vsembed/.test(s)) return "streamwish";
   if (/\bvoe\b|voe\./.test(s)) return "voe";
+  if (/video\s*app/.test(s)) return "videoapp";
+  if (/vimeos/.test(s)) return "vimeos";
   if (/vidara/.test(s)) return "vidara";
   if (/vidhide|earnvids/.test(s)) return "vidhide";
   if (/mixdrop/.test(s)) return "mixdrop";
@@ -1164,6 +1173,7 @@ export default class extends Extension {
           else if (srv === "streamwish") value = await this.streamwish(embed);
           else if (srv === "voe") value = await this.voe(embed);
           else if (srv === "vidara") value = await this.vidara(embed);
+          else if (srv === "vimeos" || srv === "videoapp") value = await this.vimeos(embed);
           else value = await this.generic(embed);
           // Solo se cachean resoluciones validas: un fallo no debe bloquear
           // los reintentos durante los siguientes minutos.
@@ -1915,6 +1925,188 @@ export default class extends Extension {
         type: /\.m3u8/i.test(url) ? "hls" : "mp4",
         url: url,
         headers: { "Referer": origin + "/", "Origin": origin, "User-Agent": UA },
+        subtitles: [],
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // ---- Vimeos / Videoapp ----
+  // Vimeos entrega una antesala con <form id="playback"> que el navegador
+  // envia por POST; despues publica XVSPlaybackGuard.create({url, credential}).
+  // El HLS exige la cabecera X-XVS-Playback con ese credential. Videoapp solo
+  // envuelve un iframe al mismo embed de Vimeos.
+  vimeosUnescape(raw) {
+    return String(raw || "")
+      .replace(/\\\//g, "/")
+      .replace(/\\u0026/gi, "&")
+      .replace(/&amp;/gi, "&")
+      .trim();
+  }
+
+  vimeosAbs(u, base) {
+    const raw = this.vimeosUnescape(u || "");
+    if (!raw) return "";
+    if (raw.indexOf("//") === 0) return "https:" + raw;
+    if (/^https?:\/\//i.test(raw)) return raw;
+    const origin = this.originOf(base);
+    if (raw.charAt(0) === "/") return origin + raw;
+    return String(base || "").replace(/\/[^\/]*$/, "/") + raw;
+  }
+
+  vimeosGate(html, baseUrl) {
+    const text = String(html || "");
+    const open = text.match(/<form[^>]*\bid=["']playback["'][^>]*>/i);
+    if (!open) return null;
+    const start = open.index || 0;
+    const end = text.indexOf("</form>", start);
+    const chunk = text.slice(start, end > 0 ? end : start + 12000);
+    const actionMatch = open[0].match(/\baction=["']([^"']*)["']/i);
+    const fields = {};
+    const re = /<input\b[^>]*>/gi;
+    let m;
+    while ((m = re.exec(chunk)) !== null) {
+      const tag = m[0];
+      const nm = tag.match(/\bname=["']([^"']+)["']/i);
+      if (!nm) continue;
+      const vm = tag.match(/\bvalue=["']([^"']*)["']/i);
+      fields[nm[1]] = this.vimeosUnescape(vm ? vm[1] : "");
+    }
+    if (!Object.keys(fields).length) return null;
+    return {
+      action: actionMatch ? this.vimeosAbs(actionMatch[1], baseUrl) : "",
+      fields: fields,
+    };
+  }
+
+  async vimeosGet(url, referer, origin) {
+    try {
+      const headers = {
+        "Miru-Url": url,
+        "Referer": referer || "https://www.google.com/",
+        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        "Accept-Language": "es-MX,es;q=0.9,en;q=0.8",
+        "User-Agent": UA,
+      };
+      if (origin) headers["Origin"] = origin;
+      const res = await this.request("", { headers: headers });
+      return typeof res === "string" ? res : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  async vimeos(embed) {
+    try {
+      let src = this.fix(embed);
+      if (!src) return null;
+      let wrapperOrigin = "";
+      const host = (src.match(/^https?:\/\/([^\/]+)/i) || [])[1] || "";
+      if (/videoapp/i.test(host)) {
+        wrapperOrigin = this.originOf(src);
+        const wrapperHtml = await this.vimeosGet(
+          src,
+          "https://www.cinecalidad.am/",
+          ""
+        );
+        if (!wrapperHtml) return null;
+        const fm =
+          wrapperHtml.match(/<iframe[^>]*\bid=["']frame["'][^>]*\bsrc=["']([^"']+)["']/i) ||
+          wrapperHtml.match(/<iframe[^>]*\bsrc=["']([^"']+)["'][^>]*\bid=["']frame["']/i) ||
+          wrapperHtml.match(/<iframe[^>]*\bsrc=["']([^"']+)["']/i);
+        if (!fm) return null;
+        src = this.vimeosAbs(fm[1], src);
+        if (!/^https?:\/\//i.test(src)) return null;
+      }
+      const origin = this.originOf(src);
+      if (!origin) return null;
+      let html = await this.vimeosGet(
+        src,
+        wrapperOrigin ? wrapperOrigin + "/" : origin + "/",
+        origin
+      );
+      if (!html) return null;
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const gate = this.vimeosGate(html, src);
+        if (!gate) break;
+        const action = gate.action || src;
+        const pairs = [];
+        for (const k in gate.fields) {
+          if (!Object.prototype.hasOwnProperty.call(gate.fields, k)) continue;
+          pairs.push(
+            encodeURIComponent(k) + "=" + encodeURIComponent(gate.fields[k])
+          );
+        }
+        let post = "";
+        try {
+          post = await this.request("", {
+            method: "post",
+            data: pairs.join("&"),
+            headers: {
+              "Miru-Url": action,
+              "Referer": src,
+              "Origin": origin,
+              "Content-Type": "application/x-www-form-urlencoded",
+              "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+              "Accept-Language": "es-MX,es;q=0.9,en;q=0.8",
+              "User-Agent": UA,
+            },
+          });
+        } catch (_) {
+          post = "";
+        }
+        if (typeof post !== "string" || !post) return null;
+        html = post;
+      }
+      if (this.vimeosGate(html, src)) return null;
+
+      const gm =
+        html.match(/XVSPlaybackGuard\.create\(\s*(\{[\s\S]*?\})\s*\)/i) ||
+        html.match(/["']?pgRuntimeGrant["']?\s*:\s*(\{[\s\S]*?\})/i);
+      let grant = null;
+      if (gm) {
+        try {
+          grant = JSON.parse(gm[1]);
+        } catch (_) {
+          grant = null;
+        }
+      }
+      let url = grant && grant.url ? this.vimeosUnescape(grant.url) : "";
+      const credential = grant && grant.credential ? String(grant.credential) : "";
+      if (!url) {
+        const cm = html.match(/<script[^>]*\bid=["']config["'][^>]*>([\s\S]*?)<\/script>/i);
+        if (cm) {
+          try {
+            const cfg = JSON.parse(cm[1]);
+            if (cfg && cfg.file) url = this.vimeosUnescape(cfg.file);
+          } catch (_) {}
+        }
+      }
+      if (!url) {
+        const dm = html.match(/https?:\/\/[^"'\s<\\]+\.m3u8[^"'\s<\\]*/i);
+        if (dm) url = this.vimeosUnescape(dm[0]);
+      }
+      if (!url && html.indexOf("eval(function(p,a,c,k,e") !== -1) {
+        const un = this.unpack(html);
+        if (un) {
+          const dm = un.match(/https?:\/\/[^"'\s<\\]+\.m3u8[^"'\s<\\]*/i);
+          if (dm) url = this.vimeosUnescape(dm[0]);
+        }
+      }
+      if (url.indexOf("//") === 0) url = "https:" + url;
+      if (!url || !/^https?:\/\//i.test(url)) return null;
+      const headers = {
+        "Referer": origin + "/",
+        "Origin": origin,
+        "User-Agent": UA,
+      };
+      if (credential) headers["X-XVS-Playback"] = credential;
+      return {
+        type: "hls",
+        url: url,
+        headers: headers,
         subtitles: [],
       };
     } catch (_) {
